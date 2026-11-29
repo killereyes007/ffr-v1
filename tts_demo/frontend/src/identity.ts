@@ -1,3 +1,5 @@
+import { CONSENT_VERSION, CONSENT_VERSION_KEY } from "./consent";
+
 const SPEAKER_ID_KEY = "fonSpeakerId";
 const SPEAKER_LABEL_KEY = "fonSpeakerLabel";
 const ONBOARDING_DONE_KEY = "fonOnboardingDone";
@@ -35,11 +37,15 @@ export function hasOnboarded(): boolean {
 }
 
 // Given once at first launch (onboarding/identify step), covering every
-// contribution made on this device afterwards — no need to re-confirm it on
-// each recording.
+// contribution made on this device afterwards: no need to re-confirm it on
+// each recording. It must match the current consent text version: when the
+// text changes, the player is asked again, once.
 export function hasConsented(): boolean {
   try {
-    return localStorage.getItem(CONSENT_GIVEN_KEY) === "1";
+    return (
+      localStorage.getItem(CONSENT_GIVEN_KEY) === "1" &&
+      localStorage.getItem(CONSENT_VERSION_KEY) === CONSENT_VERSION
+    );
   } catch {
     return true;
   }
@@ -73,9 +79,10 @@ export function saveContributionMode(mode: ContributionMode): void {
   }
 }
 
+/** Garde l'identifiant existant (nouvel accord, nouveau pseudo) ; en crée un sinon. */
 export function saveIdentity(label: string): SpeakerIdentity {
   const speakerLabel = label.trim() || generateDefaultLabel();
-  const speakerId = generateId();
+  const speakerId = peekSpeakerId() || generateId();
   try {
     localStorage.setItem(SPEAKER_ID_KEY, speakerId);
     localStorage.setItem(SPEAKER_LABEL_KEY, speakerLabel);
@@ -84,6 +91,17 @@ export function saveIdentity(label: string): SpeakerIdentity {
     // Storage unavailable: identity stays in-memory for this page load only.
   }
   return { speakerId, speakerLabel };
+}
+
+/** Remplace l'identifiant du joueur par un nouveau (clé perdue sur cet appareil). */
+export function resetSpeakerId(): string {
+  const speakerId = generateId();
+  try {
+    localStorage.setItem(SPEAKER_ID_KEY, speakerId);
+  } catch {
+    // stockage indisponible
+  }
+  return speakerId;
 }
 
 // Read-only, side-effect-free lookup for telemetry: unlike getSpeakerIdentity(),
@@ -114,8 +132,8 @@ export function getSpeakerIdentity(): SpeakerIdentity {
 }
 
 // ---- Consentements détaillés, profil facultatif et domaines préférés ------
-// Stockés localement uniquement. TODO serveur : transmettre ces choix avec
-// chaque contribution (voir docs/audit_design.md, risque « Collecte de données »).
+// Copie locale, pour l'affichage. La référence est sur le serveur
+// (playerApi.ts : /player/consent et /player/profile).
 const CONSENT_DETAILS_KEY = "fonConsentDetails";
 const PROFILE_KEY = "fonProfile";
 const DOMAIN_PREFS_KEY = "fonDomainPrefs";
@@ -176,12 +194,21 @@ export function peekSpeakerLabel(): string | null {
   }
 }
 
-/** Retire l'accord : l'onboarding (consentement, pseudo, mode) sera redemandé. */
+/**
+ * Retire l'accord sur cet appareil : l'onboarding sera redemandé, avec un
+ * nouvel identifiant (l'ancien et sa clé ne servent plus).
+ */
 export function withdrawConsent(): void {
   try {
-    localStorage.removeItem(CONSENT_GIVEN_KEY);
-    localStorage.removeItem(CONSENT_DETAILS_KEY);
-    localStorage.removeItem(ONBOARDING_DONE_KEY);
+    [
+      CONSENT_GIVEN_KEY,
+      CONSENT_DETAILS_KEY,
+      ONBOARDING_DONE_KEY,
+      CONSENT_VERSION_KEY,
+      SPEAKER_ID_KEY,
+      "fonSpeakerKey",
+      PROFILE_KEY,
+    ].forEach((key) => localStorage.removeItem(key));
   } catch {
     // stockage indisponible : rien à retirer
   }

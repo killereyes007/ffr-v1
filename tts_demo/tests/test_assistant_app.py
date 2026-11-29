@@ -141,6 +141,16 @@ class AssistantAppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("consentement explicite", response.json()["detail"])
 
+    def test_training_example_is_refused_without_a_recorded_server_consent(self):
+        with patch("assistant_app.player_db.active_consent", return_value=None):
+            with TestClient(assistant_app.web_app) as client:
+                response = client.post(
+                    "/training-examples",
+                    json={"consent": True, "speaker_id": "inconnu", "language": "Fon"},
+                )
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("accord", response.json()["detail"])
+
     def test_training_example_saves_corrected_text_and_original_audio(self):
         input_audio = self.make_wav()
         generated_audio = (16_000, np.array([0.0, 0.5, -0.5], dtype=np.float32))
@@ -150,12 +160,16 @@ class AssistantAppTests(unittest.TestCase):
         ), patch(
             "assistant_app.synthesize",
             return_value=generated_audio,
-        ) as synthesize:
+        ) as synthesize, patch(
+            "assistant_app.player_db.active_consent",
+            return_value={"consent_version": "2026-11-29"},
+        ):
             with TestClient(assistant_app.web_app) as client:
                 response = client.post(
                     "/training-examples",
                     json={
                         "consent": True,
+                        "speaker_id": "joueur-test",
                         "language": "Fon",
                         "input_audio": base64.b64encode(input_audio).decode("ascii"),
                         "asr_transcript": "Original ASR.",
@@ -174,6 +188,7 @@ class AssistantAppTests(unittest.TestCase):
             self.assertEqual((sample_directory / "input_audio.wav").read_bytes(), input_audio)
             self.assertTrue((sample_directory / "assistant_audio.wav").is_file())
 
+        self.assertEqual(metadata["consent_version"], "2026-11-29")
         self.assertEqual(metadata["asr_transcript"], "Original ASR.")
         self.assertEqual(metadata["input_transcript"], "Transcription corrigée.")
         self.assertEqual(

@@ -25,6 +25,16 @@ import XoIcon from "./XoIcon.vue";
 import XoLogo from "./XoLogo.vue";
 import XoLeaf from "./XoLeaf.vue";
 import FonKeyboard from "./FonKeyboard.vue";
+import {
+  deleteOnServer,
+  fetchMyContributions,
+  forgetLocalConsent,
+  hasServerAccount,
+  registerConsent,
+  saveServerProfile,
+  withdrawOnServer,
+  type ServerContribution,
+} from "./playerApi";
 import { applyFonKey, type FonKey } from "./fonInput";
 import { setTheme, themePref, type ThemePref } from "./theme";
 import {
@@ -348,22 +358,62 @@ function goToIdentify() {
   speakerLabelInput.value = generateDefaultLabel();
 }
 
-function confirmIdentity() {
-  if (!onboardingConsent.value || !consentAge.value) return;
-  saveIdentity(speakerLabelInput.value);
+// L'accord est enregistré sur le serveur (avec la version du texte) avant de
+// continuer : sans lui, le serveur refuserait les contributions.
+const consentSaving = ref(false);
+const consentError = ref("");
+
+async function confirmIdentity() {
+  if (!onboardingConsent.value || !consentAge.value || consentSaving.value) return;
+  consentSaving.value = true;
+  consentError.value = "";
+  const identity = saveIdentity(speakerLabelInput.value);
+  try {
+    await registerConsent(
+      {
+        ageConfirmed: consentAge.value,
+        voiceAndText: onboardingConsent.value,
+        profile: consentProfile.value,
+        publication: consentPublication.value,
+      },
+      identity.speakerLabel,
+    );
+  } catch (error) {
+    consentError.value = error instanceof Error ? error.message : "Ton accord n'a pas pu être enregistré.";
+    return;
+  } finally {
+    consentSaving.value = false;
+  }
   saveConsent();
   saveConsentDetails({ profile: consentProfile.value, publication: consentPublication.value });
+  consentView.value = getConsentDetails();
   logEvent("identify_complete", { speaker_label: speakerLabelInput.value });
   // Le profil n'est demandé que si la personne a accepté de le partager.
   appStage.value = consentProfile.value ? "profile" : "writing-check";
 }
 
-function confirmProfile() {
-  saveProfile({
+const profileSaving = ref(false);
+const profileError = ref("");
+
+async function confirmProfile() {
+  const profile = {
     ageRange: profileAge.value,
     region: profileRegion.value.trim(),
     variant: profileVariant.value.trim(),
-  });
+  };
+  if (profile.ageRange || profile.region || profile.variant) {
+    profileSaving.value = true;
+    profileError.value = "";
+    try {
+      await saveServerProfile(profile);
+    } catch (error) {
+      profileError.value = error instanceof Error ? error.message : "Ton profil n'a pas pu être enregistré.";
+      return;
+    } finally {
+      profileSaving.value = false;
+    }
+  }
+  saveProfile(profile);
   appStage.value = "writing-check";
 }
 
@@ -454,6 +504,10 @@ const statusLegend = [
   { key: "rejete", label: "Rejeté", help: "Elle n'a pas pu être gardée." },
 ] as const;
 
+function statusLabelFor(key: string): string {
+  return statusLegend.find((s) => s.key === key)?.label ?? "Reçu";
+}
+
 function formatContribDate(at: number): string {
   return new Date(at).toLocaleDateString("fr-FR", { day: "numeric", month: "long" });
 }
@@ -462,27 +516,107 @@ function setModeChoice(mode: "audio_only" | "audio_text") {
   saveContributionMode(mode);
   logEvent("contribution_mode_chosen", { mode, from: "profile" });
 }
-function setOptionalConsent(key: "profile" | "publication", value: boolean) {
-  consentView.value = { ...consentView.value, [key]: value };
-  saveConsentDetails(consentView.value);
+// --- Accords, retrait et effacement depuis le profil (enregistrés sur le serveur) ---
+const accountBusy = ref(false);
+const accountMessage = ref("");
+const accountError = ref("");
+const confirmServerDelete = ref(false);
+
+async function setOptionalConsent(key: "profile" | "publication", value: boolean) {
+  const next = { ...consentView.value, [key]: value };
+  accountBusy.value = true;
+  accountError.value = "";
+  accountMessage.value = "";
+  try {
+    // Un nouvel accord est enregistré, avec les cases mises à jour.
+    await registerConsent(
+      { ageConfirmed: true, voiceAndText: true, profile: next.profile, publication: next.publication },
+      peekSpeakerLabel() ?? "",
+    );
+    consentView.value = next;
+    saveConsentDetails(next);
+    accountMessage.value = "Ton choix est enregistré.";
+  } catch (error) {
+    accountError.value = error instanceof Error ? error.message : "Ton choix n'a pas pu être enregistré.";
+  } finally {
+    accountBusy.value = false;
+  }
 }
 function retakeWritingTest() {
   pendingTarget.value = null;
   appStage.value = "writing-check";
 }
-function doWithdrawConsent() {
+async function doWithdrawConsent() {
+  accountBusy.value = true;
+  accountError.value = "";
+  try {
+    if (hasServerAccount()) await withdrawOnServer();
+  } catch (error) {
+    accountError.value = error instanceof Error ? error.message : "Le retrait n'a pas pu être enregistré.";
+    accountBusy.value = false;
+    return;
+  }
   withdrawConsent();
+  window.location.reload();
+}
+async function doDeleteServerData() {
+  accountBusy.value = true;
+  accountError.value = "";
+  try {
+    if (hasServerAccount()) await deleteOnServer();
+  } catch (error) {
+    accountError.value = error instanceof Error ? error.message : "L'effacement n'a pas pu être fait.";
+    accountBusy.value = false;
+    return;
+  }
+  clearAllLocalData();
   window.location.reload();
 }
 function doEraseLocalData() {
   clearAllLocalData();
   window.location.reload();
 }
+
+// « Mes contributions » : statuts réels lus sur le serveur ; l'historique local
+// ne sert que si le serveur ne répond pas.
+const serverContributions = ref<ServerContribution[] | null>(null);
+const contributionsLoading = ref(false);
+const contributionsError = ref("");
+
+async function loadServerContributions() {
+  if (!hasServerAccount()) {
+    serverContributions.value = null;
+    return;
+  }
+  contributionsLoading.value = true;
+  contributionsError.value = "";
+  try {
+    serverContributions.value = await fetchMyContributions();
+  } catch (error) {
+    serverContributions.value = null;
+    contributionsError.value =
+      error instanceof Error ? `${error.message} Voici l'historique gardé sur cet appareil.` : "";
+  } finally {
+    contributionsLoading.value = false;
+  }
+}
+
+function domainLabelFor(id: string | null): string {
+  if (!id) return "Phrase libre";
+  return domains.find((d) => d.id === id)?.label ?? id;
+}
+
 function openProfileScreen(target: "profile" | "contributions") {
   activeScreen.value = target;
-  if (target === "contributions") myContributions.value = loadContributions();
+  if (target === "contributions") {
+    myContributions.value = loadContributions();
+    void loadServerContributions();
+  }
   confirmWithdraw.value = false;
   confirmErase.value = false;
+  confirmServerDelete.value = false;
+  accountMessage.value = "";
+  accountError.value = "";
   void nextTick(() => document.querySelector(".shell main")?.scrollTo({ top: 0 }));
 }
 
@@ -1195,8 +1329,12 @@ async function saveContribution() {
   } catch (error) {
     const reason = classifySaveFailure(error);
     logEvent("save_failure", { source, reason });
-    const message =
-      reason === "network"
+    const consentMissing = (error as { status?: number } | null)?.status === 403;
+    // Accord absent ou ancien sur le serveur : il sera redemandé au prochain « Jouer ».
+    if (consentMissing) forgetLocalConsent();
+    const message = consentMissing
+      ? "Ton accord doit être confirmé à nouveau avant d'envoyer. Reviens à l'accueil et appuie sur « Jouer »."
+      : reason === "network"
         ? "Ta contribution n'a pas pu être envoyée. Vérifie ta connexion internet et réessaie."
         : `Échec de l'enregistrement : ${error instanceof Error ? error.message : "erreur inconnue"}`;
     if (contributionMode.value === "domain") {
@@ -1708,7 +1846,8 @@ onBeforeUnmount(() => {
               <b>Ma voix et mes textes.</b> <em>Obligatoire</em><br />
               J'accepte que mes enregistrements et les phrases que j'écris servent à entraîner des
               modèles de reconnaissance et de synthèse vocale du fon. Ils sont gardés sur le serveur
-              du prototype et vérifiés par des locuteurs. Je n'enregistre que ma propre voix.
+              du projet. Seuls l'équipe et les experts relecteurs y ont accès. Rien n'est utilisé
+              avant d'être validé par un expert. Je n'enregistre que ma propre voix.
             </span>
           </label>
           <label class="consent xo-consent">
@@ -1722,17 +1861,25 @@ onBeforeUnmount(() => {
             <input v-model="consentPublication" type="checkbox" />
             <span>
               <b>Un jeu de données ouvert.</b> <em>Facultatif</em><br />
-              J'accepte que mes contributions validées soient publiées dans un jeu de données ouvert.
+              J'accepte que mes contributions validées soient publiées dans un jeu de données ouvert,
+              sous licence CC BY 4.0, sans mon pseudonyme ni rien qui permette de me reconnaître.
             </span>
           </label>
           <p class="hint">
-            Tu peux retirer ton accord ou supprimer tes enregistrements à tout moment en écrivant au
-            responsable du projet. Ces choix valent pour cet appareil.
+            Tu peux changer ces choix, retirer ton accord ou effacer tes enregistrements à tout
+            moment, depuis ton profil. Si tu retires ton accord, tes contributions ne servent plus,
+            même déjà validées.
           </p>
         </fieldset>
+        <p v-if="consentError" class="status" data-state="error" role="alert">{{ consentError }}</p>
         <div class="onboarding-actions">
-          <button class="button" type="button" :disabled="!onboardingConsent || !consentAge" @click="confirmIdentity">
-            Continuer
+          <button
+            class="button"
+            type="button"
+            :disabled="!onboardingConsent || !consentAge || consentSaving"
+            @click="confirmIdentity"
+          >
+            {{ consentSaving ? "Enregistrement…" : "Continuer" }}
           </button>
         </div>
       </section>
@@ -1757,9 +1904,13 @@ onBeforeUnmount(() => {
         <input id="profile-region" v-model="profileRegion" class="xo-input" type="text" maxlength="60" placeholder="Ex. : Atlantique, Zou, Ouémé…" />
         <label class="prompt-label" for="profile-variant">Ta variante de fon</label>
         <input id="profile-variant" v-model="profileVariant" class="xo-input" type="text" maxlength="60" placeholder="Si tu la connais" />
+        <p class="hint">Ces infos ne sont jamais rangées avec ton pseudonyme dans le jeu de données.</p>
+        <p v-if="profileError" class="status" data-state="error" role="alert">{{ profileError }}</p>
         <div class="onboarding-actions">
           <button class="button button-secondary" type="button" @click="appStage = 'writing-check'">Passer</button>
-          <button class="button" type="button" @click="confirmProfile">Continuer</button>
+          <button class="button" type="button" :disabled="profileSaving" @click="confirmProfile">
+            {{ profileSaving ? "Enregistrement…" : "Continuer" }}
+          </button>
         </div>
       </section>
     </main>
@@ -2371,13 +2522,13 @@ onBeforeUnmount(() => {
           <li><XoIcon name="check" /> Ma voix et mes textes servent à entraîner des modèles <em>Obligatoire</em></li>
           <li>
             <label>
-              <input type="checkbox" :checked="consentView.profile" @change="setOptionalConsent('profile', ($event.target as HTMLInputElement).checked)" />
+              <input type="checkbox" :checked="consentView.profile" :disabled="accountBusy" @change="setOptionalConsent('profile', ($event.target as HTMLInputElement).checked)" />
               Mon profil (âge, région, variante) <em>Facultatif</em>
             </label>
           </li>
           <li>
             <label>
-              <input type="checkbox" :checked="consentView.publication" @change="setOptionalConsent('publication', ($event.target as HTMLInputElement).checked)" />
+              <input type="checkbox" :checked="consentView.publication" :disabled="accountBusy" @change="setOptionalConsent('publication', ($event.target as HTMLInputElement).checked)" />
               Publication dans un jeu de données ouvert <em>Facultatif</em>
             </label>
           </li>
@@ -2386,25 +2537,41 @@ onBeforeUnmount(() => {
           <button class="button button-secondary xo-danger" type="button" @click="confirmWithdraw = true">Retirer mon accord</button>
         </template>
         <div v-else class="xo-confirm" role="alertdialog" aria-label="Confirmer le retrait de l'accord">
-          <p>Tu devras redonner ton accord pour rejouer. Tu es sûr·e ?</p>
+          <p>
+            Tes contributions ne serviront plus, même celles déjà validées. Tu devras redonner ton
+            accord pour rejouer. Tu es sûr·e ?
+          </p>
           <div class="xo-write-actions">
-            <button class="button xo-danger-fill" type="button" @click="doWithdrawConsent">Oui, retirer</button>
+            <button class="button xo-danger-fill" type="button" :disabled="accountBusy" @click="doWithdrawConsent">Oui, retirer</button>
             <button class="button button-secondary" type="button" @click="confirmWithdraw = false">Annuler</button>
           </div>
         </div>
+        <p v-if="accountMessage" class="status" data-state="success" role="status">{{ accountMessage }}</p>
+        <p v-if="accountError" class="status" data-state="error" role="alert">{{ accountError }}</p>
       </section>
 
       <section class="card xo-panel">
         <h2>Mes enregistrements</h2>
         <p class="story-copy">
-          Pour supprimer les enregistrements déjà envoyés au serveur, écris au responsable du projet.
-          <!-- TODO serveur : route de suppression par speaker_id -->
+          Tu peux effacer du serveur tout ce que tu as envoyé : voix, textes et profil.
         </p>
+        <template v-if="!confirmServerDelete">
+          <button class="button button-secondary xo-danger" type="button" @click="confirmServerDelete = true">
+            Effacer mes enregistrements du serveur
+          </button>
+        </template>
+        <div v-else class="xo-confirm" role="alertdialog" aria-label="Confirmer l'effacement sur le serveur">
+          <p>Tes voix, tes textes et ton profil seront effacés du serveur, sans retour possible. Tu es sûr·e ?</p>
+          <div class="xo-write-actions">
+            <button class="button xo-danger-fill" type="button" :disabled="accountBusy" @click="doDeleteServerData">Oui, tout effacer</button>
+            <button class="button button-secondary" type="button" @click="confirmServerDelete = false">Annuler</button>
+          </div>
+        </div>
         <template v-if="!confirmErase">
           <button class="button button-secondary xo-danger" type="button" @click="confirmErase = true">Effacer mes données sur cet appareil</button>
         </template>
         <div v-else class="xo-confirm" role="alertdialog" aria-label="Confirmer l'effacement">
-          <p>Points, historique et réglages seront effacés d'ici. Les enregistrements déjà envoyés restent sur le serveur.</p>
+          <p>Points, historique et réglages seront effacés de cet appareil. Tes enregistrements restent sur le serveur.</p>
           <div class="xo-write-actions">
             <button class="button xo-danger-fill" type="button" @click="doEraseLocalData">Oui, effacer</button>
             <button class="button button-secondary" type="button" @click="confirmErase = false">Annuler</button>
@@ -2416,11 +2583,28 @@ onBeforeUnmount(() => {
     <main v-else-if="activeScreen === 'contributions'" class="xo-screen">
       <button class="xo-back" type="button" @click="showHome"><XoIcon name="back" /> Accueil</button>
       <h1 class="xo-screen-title">Mes contributions</h1>
-      <p class="xo-screen-sub">
+      <p v-if="serverContributions" class="xo-screen-sub">
+        {{ serverContributions.length }} contribution{{ serverContributions.length === 1 ? "" : "s" }} sur le serveur.
+      </p>
+      <p v-else class="xo-screen-sub">
         {{ myContributions.length }} envoyée{{ myContributions.length === 1 ? "" : "s" }} depuis cet appareil.
       </p>
+      <p v-if="contributionsLoading" class="hint" role="status">Je récupère tes statuts…</p>
+      <p v-if="contributionsError" class="status" data-state="error" role="alert">{{ contributionsError }}</p>
 
-      <ul v-if="myContributions.length" class="xo-contribs">
+      <ul v-if="serverContributions && serverContributions.length" class="xo-contribs">
+        <li v-for="c in serverContributions" :key="c.id" class="xo-contrib">
+          <div>
+            <strong>{{ c.text }}</strong>
+            <small>
+              {{ domainLabelFor(c.domain_id) }}
+              <template v-if="c.created_at"> · {{ formatContribDate(Date.parse(c.created_at)) }}</template>
+            </small>
+          </div>
+          <span class="xo-status" :data-status="c.status">{{ statusLabelFor(c.status) }}</span>
+        </li>
+      </ul>
+      <ul v-else-if="!serverContributions && myContributions.length" class="xo-contribs">
         <li v-for="c in myContributions" :key="c.id" class="xo-contrib">
           <div>
             <strong>{{ c.text }}</strong>
@@ -2447,7 +2631,7 @@ onBeforeUnmount(() => {
             <small>{{ st.help }}</small>
           </li>
         </ul>
-        <p class="hint">Pour l'instant, tout s'affiche « Reçu » : le suivi des relectures arrive bientôt.</p>
+        <p class="hint">Les points complets arrivent quand un expert valide ta contribution.</p>
       </details>
     </main>
 

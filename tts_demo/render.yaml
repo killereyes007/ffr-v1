@@ -18,3 +18,5 @@ services:
         sync: false
       - key: ADMIN_DASHBOARD_TOKEN
         sync: false
+      - key: EXPERT_TOKENS
+        sync: false

@@ -40,3 +40,42 @@ Le niveau découle du type : mot = facile, phrase = moyen, paragraphe = difficil
 - **Non testé sur PostgreSQL** : essayé avec SQLite uniquement (aucun identifiant PostgreSQL à disposition). À tester par l'équipe avec la vraie `DATABASE_URL`.
 - Le contenu est du français rédigé à la main pour le jeu ; à faire relire (vocabulaire du quotidien béninois, niveaux).
 - Les statuts de validation par les experts ne sont pas encore reliés à la table `contributions` (colonne `review_status` prête).
+
+## Rôle A : joueurs, consentement et experts
+
+Code : `tts_demo/player_db.py` (tables) et `tts_demo/player_api.py` (routes). Les tables sont créées au démarrage dans la même base.
+
+| Table | Rôle |
+| --- | --- |
+| `players` | un joueur : identifiant, clé secrète **hachée**, pseudonyme, profil facultatif (tranche d'âge, région, variante) |
+| `consents` | un accord par ligne : version du texte, date, cases acceptées (âge, voix et textes, profil, publication), date de retrait |
+| `review_decisions` | trace de chaque décision d'expert : qui, quand, décision, raison, texte fon d'origine et corrigé, statut avant et après |
+| `data_deletions` | trace minimale d'un effacement demandé par un joueur (identifiant, nombre d'enregistrements, date) |
+
+### Routes du joueur
+
+Le joueur envoie `X-Speaker-Id` et `X-Speaker-Key`. La clé est remise au premier accord et n'est gardée que sur son appareil.
+
+| Route | Effet |
+| --- | --- |
+| `POST /player/consent` | enregistre un accord (`version`, `age_confirmed`, `voice_and_text`, `profile`, `publication`). Refusé si la version n'est pas la version actuelle (409), sans l'âge ou sans l'accord voix et textes (400), ou pour un joueur connu sans sa clé (403) |
+| `POST /player/profile` | enregistre le profil, seulement si l'accord « profil » est donné |
+| `GET /player/contributions` | ses contributions avec leur statut : `recu`, `relecture`, `expert`, `valide`, `rejete` |
+| `POST /player/withdraw` | retire l'accord : toutes ses contributions passent au statut `retire`, même validées, et le profil est effacé |
+| `POST /player/delete` | efface ses fichiers, ses lignes et son profil ; garde une trace dans `data_deletions` |
+
+`POST /training-phrases` et `POST /training-examples` refusent désormais (403) un joueur sans accord enregistré à la version actuelle, et notent `consent_version` dans `metadata.json`.
+
+### Routes des experts
+
+L'expert envoie `X-Expert-Token`. Les jetons sont dans la variable `EXPERT_TOKENS` (« Nom1:jeton1,Nom2:jeton2 », 12 caractères minimum par jeton) ; `ADMIN_DASHBOARD_TOKEN` est aussi accepté sous le nom « Admin ». Page : `/game#/experts`.
+
+| Route | Effet |
+| --- | --- |
+| `GET /experts/api/me` | nom de l'expert et nombre de contributions à relire |
+| `GET /experts/api/queue` | contributions à relire (statuts `unreviewed`, `self-reviewed`, `en_relecture`, `a_valider`) |
+| `GET /experts/api/audio/{id}` | enregistrement de la contribution |
+| `GET /experts/api/history/{id}` | décisions déjà prises sur la contribution |
+| `POST /experts/api/decision` | `valider`, `corriger` (texte corrigé obligatoire) ou `rejeter` (raison obligatoire). Statut : `valide` ou `rejete_expert`. Le statut et la correction sont aussi reportés dans `metadata.json` |
+
+**Pour l'export (rôle B) :** ne lire que `review_status = 'valide'`, et prendre le texte corrigé dans `review_decisions.fon_text_corrected` (ou `fon_text_corrected` dans `metadata.json`) s'il existe. Une contribution `retire` ne doit jamais sortir.

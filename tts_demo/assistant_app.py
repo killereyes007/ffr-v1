@@ -24,6 +24,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 import game_db
+import player_api
+import player_db
 from app import MODEL_ID, synthesize
 from assistant_asr import (
     ASR_MODEL_ID,
@@ -74,6 +76,14 @@ ALLOWED_ANALYTICS_EVENTS = {
     "pwa_install_accepted",
     "pwa_install_dismissed",
     "ios_manual_banner_shown",
+    # Évènements envoyés par le jeu (choix du mode, domaines, manches).
+    "contribution_mode_chosen",
+    "domain_selected",
+    "domain_item_chosen",
+    "domain_item_complete",
+    "round_start",
+    "round_card_shown",
+    "round_end",
 }
 
 
@@ -126,6 +136,7 @@ def persist_training_example(
     fon_answer,
     speaker_id=None,
     speaker_label=None,
+    consent_version=None,
 ):
     DATASET_DIR.mkdir(parents=True, exist_ok=True)
     sample_id = str(uuid.uuid4())
@@ -136,6 +147,7 @@ def persist_training_example(
         "sample_id": sample_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "consent": True,
+        "consent_version": consent_version,
         "speaker_id": speaker_id,
         "speaker_label": speaker_label,
         "input_language": language,
@@ -181,6 +193,7 @@ def persist_training_phrase(
     content_mode="libre",
     contribution_mode="audio_text",
     difficulty=None,
+    consent_version=None,
 ):
     phrase_dir = DATASET_DIR / "phrase-pairs"
     phrase_dir.mkdir(parents=True, exist_ok=True)
@@ -200,6 +213,7 @@ def persist_training_phrase(
         "sample_id": sample_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "consent": True,
+        "consent_version": consent_version,
         "speaker_id": speaker_id,
         "speaker_label": speaker_label,
         "contribution_source": contribution_source,
@@ -1011,8 +1025,27 @@ web_app = FastAPI()
 
 try:
     game_db.init_db(DATASET_DIR)
+    player_api.configure(DATASET_DIR)
 except Exception:  # noqa: BLE001 - le jeu doit démarrer même sans base
     LOGGER.exception("Base de données du jeu indisponible")
+
+# Consentement, profil, retrait, effacement et espace experts (rôle A).
+web_app.include_router(player_api.router)
+
+
+async def require_active_consent(speaker_id):
+    """Refuse l'envoi si le joueur n'a pas d'accord enregistré à la version actuelle."""
+    try:
+        consent = await run_in_threadpool(player_db.active_consent, speaker_id)
+    except Exception as error:
+        LOGGER.exception("Vérification du consentement impossible")
+        raise HTTPException(status_code=503, detail="Serveur indisponible, réessaie plus tard.") from error
+    if consent is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Ton accord n'est pas enregistré ou doit être renouvelé.",
+        )
+    return consent
 
 
 @web_app.get("/game/domains")
@@ -1186,6 +1219,7 @@ async def save_training_example_request(request: Request):
     encoded_audio = payload.get("input_audio")
     speaker_id = sanitize_speaker_field(payload.get("speaker_id"))
     speaker_label = sanitize_speaker_field(payload.get("speaker_label"))
+    consent = await require_active_consent(speaker_id)
     if language not in ("Français", "Fon"):
         raise HTTPException(status_code=400, detail="La langue parlée est invalide.")
     if not isinstance(input_transcript, str) or not input_transcript.strip():
@@ -1232,6 +1266,7 @@ async def save_training_example_request(request: Request):
             fon_answer.strip(),
             speaker_id,
             speaker_label,
+            consent["consent_version"],
         )
     except Exception as error:
         LOGGER.exception("Could not save a consented Fon training example")
@@ -1383,6 +1418,7 @@ async def save_training_phrase_request(request: Request):
     )
     speaker_id = sanitize_speaker_field(payload.get("speaker_id"))
     speaker_label = sanitize_speaker_field(payload.get("speaker_label"))
+    consent = await require_active_consent(speaker_id)
     try:
         sample_id, audio = await run_in_threadpool(
             persist_training_phrase,
@@ -1400,6 +1436,7 @@ async def save_training_phrase_request(request: Request):
             content_mode,
             contribution_mode,
             difficulty,
+            consent["consent_version"],
         )
     except Exception as error:
         LOGGER.exception("Could not save a consented Fon phrase pair")

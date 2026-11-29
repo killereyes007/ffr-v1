@@ -1,123 +1,217 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import FonKeyboard from "./FonKeyboard.vue";
 import { applyFonKey, type FonKey } from "./fonInput";
 import XoIcon from "./XoIcon.vue";
 import XoLogo from "./XoLogo.vue";
 
-// Espace experts : file de relecture. Accès : <url du jeu>#/experts
-// TODO données : tout ce qui suit est de la DÉMONSTRATION (aucune route serveur
-// n'existe encore). Rien n'est envoyé ni enregistré. Le fon ci-dessous n'est pas
-// validé : « à valider par un linguiste ».
+// Espace experts : file de relecture réelle. Accès : <url du jeu>#/experts
+// Chaque expert a son jeton (variable serveur EXPERT_TOKENS) ; chaque décision
+// est tracée à son nom. Aucune contribution ne sert avant d'être validée ici.
 
-type Verdict = "valider" | "corriger" | "rejeter" | "attente";
-type Status = "a_valider" | "valide" | "corrige" | "rejete";
+type Decision = "valider" | "corriger" | "rejeter";
 
-interface Syllable {
-  t: string;
-  uncertain: boolean;
-}
-interface Item {
-  id: number;
-  contributor: string;
-  domain: string;
-  french: string;
-  syllables: Syllable[];
-  correction: string;
-  status: Status;
-  avis: { name: string; verdict: Verdict; note: string }[];
+interface QueueItem {
+  id: string;
+  speaker_label: string | null;
+  domain_label: string;
+  french_text: string | null;
+  fon_text: string | null;
+  contribution_mode: string | null;
+  review_status: string;
+  has_human_audio: boolean;
+  created_at: string | null;
 }
 
-const mk = (s: string[], uncertainIdx: number[] = []): Syllable[] =>
-  s.map((t, i) => ({ t: t.normalize("NFC"), uncertain: uncertainIdx.includes(i) }));
+interface PastDecision {
+  id: string;
+  expert_name: string;
+  decision: Decision;
+  reason: string | null;
+  fon_text_original: string | null;
+  fon_text_corrected: string | null;
+  created_at: string;
+}
 
-const items = ref<Item[]>([
-  {
-    id: 1,
-    contributor: "Voix-4821",
-    domain: "Marché et commerce",
-    french: "Je mange (démonstration)",
-    syllables: mk(["Un", "nɔ́", "ɖu", "nǔ"], [2]),
-    correction: "Un nɔ́ ɖu nǔ",
-    status: "a_valider",
-    avis: [
-      { name: "Gardien 1", verdict: "valider", note: "Tons corrects." },
-      { name: "Gardien 2", verdict: "corriger", note: "Un doute sur la 3e syllabe." },
-      { name: "Gardien 3", verdict: "attente", note: "" },
-    ],
-  },
-  {
-    id: 2,
-    contributor: "Voix-1093",
-    domain: "Santé",
-    french: "Phrase de démonstration n° 2",
-    syllables: mk(["syl-1", "syl-2", "syl-3"], [1]),
-    correction: "",
-    status: "a_valider",
-    avis: [
-      { name: "Gardien 1", verdict: "attente", note: "" },
-      { name: "Gardien 2", verdict: "attente", note: "" },
-      { name: "Gardien 3", verdict: "attente", note: "" },
-    ],
-  },
-  {
-    id: 3,
-    contributor: "Voix-7710",
-    domain: "Agriculture et élevage",
-    french: "Phrase de démonstration n° 3",
-    syllables: mk(["syl-1", "syl-2"]),
-    correction: "",
-    status: "a_valider",
-    avis: [
-      { name: "Gardien 1", verdict: "rejeter", note: "Audio coupé." },
-      { name: "Gardien 2", verdict: "rejeter", note: "Bruit de fond." },
-      { name: "Gardien 3", verdict: "attente", note: "" },
-    ],
-  },
-]);
+const TOKEN_KEY = "xoExpertToken";
 
+function readToken(): string {
+  try {
+    return sessionStorage.getItem(TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+const token = ref(readToken());
+const tokenInput = ref("");
+const expertName = ref("");
+const loginError = ref("");
+const loading = ref(false);
+
+const items = ref<QueueItem[]>([]);
 const current = ref(0);
-const item = computed(() => items.value[current.value]);
+const item = computed<QueueItem | null>(() => items.value[current.value] ?? null);
+const pendingTotal = ref(0);
+
+const correction = ref("");
+const reason = ref("");
+const formError = ref("");
+const sending = ref(false);
+const history = ref<PastDecision[]>([]);
+const audioUrl = ref<string | null>(null);
+const audioError = ref("");
 const textarea = ref<HTMLTextAreaElement | null>(null);
 const toast = ref("");
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-const statusLabel: Record<Status, string> = {
-  a_valider: "À valider",
-  valide: "Validé",
-  corrige: "Corrigé",
-  rejete: "Rejeté",
-};
-const statusKey: Record<Status, string> = { a_valider: "expert", valide: "valide", corrige: "relecture", rejete: "rejete" };
-const verdictLabel: Record<Verdict, string> = { valider: "Valide", corriger: "À corriger", rejeter: "Rejette", attente: "En attente" };
-
-const pending = computed(() => items.value.filter((i) => i.status === "a_valider").length);
-const consensus = computed(() => {
-  const count = (v: Verdict) => item.value.avis.filter((a) => a.verdict === v).length;
-  return { valider: count("valider"), corriger: count("corriger"), rejeter: count("rejeter") };
-});
+const decisionLabel: Record<Decision, string> = { valider: "Validé", corriger: "Corrigé puis validé", rejeter: "Rejeté" };
 
 function say(message: string) {
   toast.value = message;
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (toast.value = ""), 2200);
+  toastTimer = setTimeout(() => (toast.value = ""), 2600);
 }
 
-function decide(status: Status) {
-  item.value.status = status;
-  say(`${statusLabel[status]} (démonstration : rien n'est enregistré)`);
-  const next = items.value.findIndex((i, idx) => idx > current.value && i.status === "a_valider");
-  if (next >= 0) current.value = next;
+async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: { "Content-Type": "application/json", "X-Expert-Token": token.value, ...(init.headers ?? {}) },
+  });
+  if (response.status === 403) {
+    logout(expertName.value ? "Ton jeton n'est plus accepté. Reconnecte-toi." : "Ce jeton n'est pas reconnu.");
+    throw new Error("Accès refusé.");
+  }
+  const data: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail =
+      typeof data === "object" && data !== null && "detail" in data
+        ? String((data as { detail: unknown }).detail)
+        : "Le serveur n'a pas pu traiter la demande.";
+    throw new Error(detail);
+  }
+  return data as T;
+}
+
+async function login() {
+  loginError.value = "";
+  token.value = tokenInput.value.trim();
+  if (!token.value) return;
+  try {
+    await loadQueue();
+    try {
+      sessionStorage.setItem(TOKEN_KEY, token.value);
+    } catch {
+      // stockage indisponible : la session dure le temps de la page
+    }
+    tokenInput.value = "";
+  } catch (error) {
+    if (!loginError.value) loginError.value = error instanceof Error ? error.message : "Connexion impossible.";
+    token.value = "";
+  }
+}
+
+function logout(message = "") {
+  token.value = "";
+  expertName.value = "";
+  items.value = [];
+  loginError.value = message;
+  try {
+    sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // rien à effacer
+  }
+}
+
+async function loadQueue() {
+  loading.value = true;
+  try {
+    const me = await api<{ name: string; pending: number }>("/experts/api/me");
+    expertName.value = me.name;
+    pendingTotal.value = me.pending;
+    const data = await api<{ items: QueueItem[] }>("/experts/api/queue?limit=50");
+    items.value = data.items;
+    current.value = 0;
+  } finally {
+    loading.value = false;
+  }
+}
+
+function revokeAudio() {
+  if (audioUrl.value) URL.revokeObjectURL(audioUrl.value);
+  audioUrl.value = null;
+}
+
+// À chaque contribution affichée : on prépare la correction, l'audio et l'historique.
+watch(item, async (it) => {
+  revokeAudio();
+  audioError.value = "";
+  formError.value = "";
+  reason.value = "";
+  history.value = [];
+  correction.value = it?.fon_text ?? "";
+  if (!it) return;
+  if (it.has_human_audio) {
+    try {
+      const response = await fetch(`/experts/api/audio/${it.id}`, { headers: { "X-Expert-Token": token.value } });
+      if (!response.ok) throw new Error();
+      if (item.value?.id === it.id) audioUrl.value = URL.createObjectURL(await response.blob());
+    } catch {
+      audioError.value = "L'audio de cette contribution est introuvable.";
+    }
+  }
+  try {
+    const data = await api<{ decisions: PastDecision[] }>(`/experts/api/history/${it.id}`);
+    if (item.value?.id === it.id) history.value = data.decisions;
+  } catch {
+    // l'historique est facultatif à l'affichage
+  }
+});
+
+async function decide(decision: Decision) {
+  const it = item.value;
+  if (!it || sending.value) return;
+  formError.value = "";
+  const corrected = correction.value.normalize("NFC").trim();
+  if (decision === "corriger" && (!corrected || corrected === (it.fon_text ?? "").trim())) {
+    formError.value = "Modifie le texte en fon avant de choisir « Corriger ».";
+    textarea.value?.focus();
+    return;
+  }
+  if (decision === "rejeter" && !reason.value.trim()) {
+    formError.value = "Indique en quelques mots pourquoi tu rejettes cette contribution.";
+    return;
+  }
+  sending.value = true;
+  try {
+    await api("/experts/api/decision", {
+      method: "POST",
+      body: JSON.stringify({
+        contribution_id: it.id,
+        decision,
+        reason: reason.value.trim() || null,
+        fon_text_corrected: decision === "corriger" ? corrected : null,
+      }),
+    });
+    say(`${decisionLabel[decision]} : décision enregistrée à ton nom.`);
+    items.value = items.value.filter((x) => x.id !== it.id);
+    pendingTotal.value = Math.max(0, pendingTotal.value - 1);
+    if (current.value >= items.value.length) current.value = Math.max(0, items.value.length - 1);
+  } catch (error) {
+    formError.value = error instanceof Error ? error.message : "La décision n'a pas pu être enregistrée.";
+  } finally {
+    sending.value = false;
+  }
 }
 
 function onFonKey(key: FonKey) {
   const el = textarea.value;
-  const value = item.value.correction;
+  const value = correction.value;
   const start = el?.selectionStart ?? value.length;
   const end = el?.selectionEnd ?? value.length;
   const result = applyFonKey(value, start, end, key);
   if (!result) return;
-  item.value.correction = result.value;
+  correction.value = result.value;
   if (!el) return;
   requestAnimationFrame(() => {
     el.focus();
@@ -125,22 +219,30 @@ function onFonKey(key: FonKey) {
   });
 }
 
-function toggleUncertain(index: number) {
-  item.value.syllables[index].uncertain = !item.value.syllables[index].uncertain;
+function formatDate(iso: string | null): string {
+  if (!iso) return "";
+  return new Date(iso).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
 function onKey(e: KeyboardEvent) {
   const tag = (e.target as HTMLElement | null)?.tagName;
-  if (tag === "TEXTAREA" || tag === "INPUT" || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!item.value || tag === "TEXTAREA" || tag === "INPUT" || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (k === "v") decide("valide");
+  if (k === "v") void decide("valider");
   else if (k === "c") {
     textarea.value?.focus();
     e.preventDefault();
-  } else if (k === "r") decide("rejete");
+  } else if (k === "r") void decide("rejeter");
 }
-onMounted(() => window.addEventListener("keydown", onKey));
-onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
+
+onMounted(() => {
+  window.addEventListener("keydown", onKey);
+  if (token.value) void loadQueue().catch(() => undefined);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKey);
+  revokeAudio();
+});
 </script>
 
 <template>
@@ -150,80 +252,108 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
       <XoLogo :size="44" />
       <div>
         <h1 class="xo-title xo-exp-h1">Espace experts</h1>
-        <p class="xo-exp-sub">{{ pending }} à relire</p>
+        <p v-if="expertName" class="xo-exp-sub">
+          {{ expertName }} · {{ pendingTotal }} à relire
+          <button class="xo-exp-logout" type="button" @click="logout()">Se déconnecter</button>
+        </p>
       </div>
     </div>
-    <p class="xo-exp-demo" role="note">
-      Données de démonstration : rien n'est envoyé ni enregistré. Le fon affiché est à valider par un linguiste.
-    </p>
 
-    <main class="xo-exp-grid">
+    <!-- Connexion -->
+    <section v-if="!expertName" class="xo-exp-col xo-exp-login" aria-label="Connexion">
+      <h2 class="xo-exp-h2">Connexion</h2>
+      <p class="xo-exp-help">Entre le jeton d'expert que l'équipe t'a remis. Chaque décision est enregistrée à ton nom.</p>
+      <form @submit.prevent="login">
+        <label class="xo-exp-h3" for="expert-token">Jeton d'expert</label>
+        <input id="expert-token" v-model="tokenInput" class="xo-exp-input" type="password" autocomplete="current-password" />
+        <p v-if="loginError" class="xo-exp-error" role="alert">{{ loginError }}</p>
+        <button class="xo-btn" type="submit" :disabled="loading || !tokenInput.trim()">
+          {{ loading ? "Connexion…" : "Se connecter" }}
+        </button>
+      </form>
+    </section>
+
+    <main v-else class="xo-exp-grid">
       <!-- Colonne 1 : file de relecture -->
       <nav class="xo-exp-col" aria-label="File de relecture">
         <h2 class="xo-exp-h2">File</h2>
+        <p v-if="!items.length" class="xo-exp-help">Rien à relire pour le moment.</p>
         <ul class="xo-exp-queue">
           <li v-for="(it, idx) in items" :key="it.id">
-            <button type="button" :class="{ 'is-current': idx === current }" :aria-current="idx === current ? 'true' : undefined" @click="current = idx">
-              <strong>{{ it.contributor }}</strong>
-              <small>{{ it.domain }}</small>
-              <span class="xo-status" :data-status="statusKey[it.status]">{{ statusLabel[it.status] }}</span>
+            <button
+              type="button"
+              :class="{ 'is-current': idx === current }"
+              :aria-current="idx === current ? 'true' : undefined"
+              @click="current = idx"
+            >
+              <strong>{{ it.speaker_label || "Anonyme" }}</strong>
+              <small>{{ it.domain_label }} · {{ formatDate(it.created_at) }}</small>
+              <span class="xo-status" data-status="expert">À valider</span>
             </button>
           </li>
         </ul>
+        <button class="xo-btn xo-btn--secondary" type="button" :disabled="loading" @click="loadQueue">
+          <XoIcon name="redo" /> Actualiser
+        </button>
       </nav>
 
-      <!-- Colonne 2 : revue -->
-      <section class="xo-exp-col xo-exp-review" aria-label="Relecture">
-        <h2 class="xo-exp-h2">{{ item.domain }}</h2>
-        <p class="xo-exp-french">{{ item.french }}</p>
+      <!-- Colonne 2 : relecture -->
+      <section v-if="item" class="xo-exp-col xo-exp-review" aria-label="Relecture">
+        <h2 class="xo-exp-h2">{{ item.domain_label }}</h2>
+        <p class="xo-exp-french">{{ item.french_text }}</p>
 
         <div class="xo-exp-audio" role="group" aria-label="Audio">
-          <button class="xo-btn xo-btn--secondary" type="button" disabled aria-label="Lecture audio (indisponible en démonstration)">
-            <XoIcon name="play" /> Écouter
-          </button>
-          <span class="xo-exp-wavebar" aria-hidden="true"></span>
-          <small>Audio de démonstration</small>
+          <audio v-if="audioUrl" :src="audioUrl" controls preload="metadata" aria-label="Écouter la contribution"></audio>
+          <small v-else-if="audioError">{{ audioError }}</small>
+          <small v-else-if="!item.has_human_audio">Pas d'audio pour cette contribution.</small>
+          <small v-else>Chargement de l'audio…</small>
         </div>
 
-        <h3 class="xo-exp-h3">Transcription par syllabes</h3>
-        <p class="xo-exp-help">Touche une syllabe pour la marquer « à confirmer ».</p>
-        <div class="xo-syllables xo-fon" lang="fon">
-          <button
-            v-for="(syl, i) in item.syllables"
-            :key="i"
-            type="button"
-            class="xo-syllable"
-            :class="{ 'xo-syllable--uncertain': syl.uncertain }"
-            :aria-pressed="syl.uncertain"
-            @click="toggleUncertain(i)"
-          >
-            {{ syl.t }}<small v-if="syl.uncertain">à confirmer</small>
-          </button>
-        </div>
+        <h3 class="xo-exp-h3">Texte en fon du contributeur</h3>
+        <p v-if="item.fon_text" class="xo-exp-french xo-fon" lang="fon">{{ item.fon_text }}</p>
+        <p v-else class="xo-exp-help">Contribution à l'oral seulement : aucun texte écrit.</p>
 
-        <h3 class="xo-exp-h3">Correction</h3>
-        <textarea ref="textarea" v-model="item.correction" class="xo-fon xo-exp-textarea" lang="fon" rows="3" placeholder="Écris la version corrigée…"></textarea>
+        <h3 class="xo-exp-h3"><label for="expert-correction">Correction (si besoin)</label></h3>
+        <textarea
+          id="expert-correction"
+          ref="textarea"
+          v-model="correction"
+          class="xo-fon xo-exp-textarea"
+          lang="fon"
+          rows="3"
+          placeholder="Écris la version corrigée en fon…"
+        ></textarea>
         <FonKeyboard @key="onFonKey" />
 
+        <h3 class="xo-exp-h3"><label for="expert-reason">Raison (obligatoire pour rejeter)</label></h3>
+        <input id="expert-reason" v-model="reason" class="xo-exp-input" type="text" maxlength="500" placeholder="Ex. : bruit de fond, phrase coupée, mauvais ton…" />
+
+        <p v-if="formError" class="xo-exp-error" role="alert">{{ formError }}</p>
         <div class="xo-exp-actions" role="group" aria-label="Décision">
-          <button class="xo-btn" type="button" @click="decide('valide')"><XoIcon name="check" /> Valider <kbd>V</kbd></button>
-          <button class="xo-btn xo-btn--secondary" type="button" @click="decide('corrige')"><XoIcon name="pen" /> Corriger <kbd>C</kbd></button>
-          <button class="xo-btn xo-btn--secondary xo-exp-reject" type="button" @click="decide('rejete')"><XoIcon name="close" /> Rejeter <kbd>R</kbd></button>
+          <button class="xo-btn" type="button" :disabled="sending" @click="decide('valider')"><XoIcon name="check" /> Valider <kbd>V</kbd></button>
+          <button class="xo-btn xo-btn--secondary" type="button" :disabled="sending" @click="decide('corriger')"><XoIcon name="pen" /> Corriger <kbd>C</kbd></button>
+          <button class="xo-btn xo-btn--secondary xo-exp-reject" type="button" :disabled="sending" @click="decide('rejeter')"><XoIcon name="close" /> Rejeter <kbd>R</kbd></button>
         </div>
       </section>
+      <section v-else class="xo-exp-col xo-exp-review" aria-label="Relecture">
+        <h2 class="xo-exp-h2">Tout est relu</h2>
+        <p class="xo-exp-help">La file est vide. Reviens plus tard ou appuie sur « Actualiser ».</p>
+      </section>
 
-      <!-- Colonne 3 : avis des 3 Gardiens -->
-      <aside class="xo-exp-col" aria-label="Avis des Gardiens">
-        <h2 class="xo-exp-h2">Avis des 3 Gardiens</h2>
+      <!-- Colonne 3 : trace des décisions -->
+      <aside class="xo-exp-col" aria-label="Historique">
+        <h2 class="xo-exp-h2">Historique</h2>
+        <p v-if="!history.length" class="xo-exp-help">Aucune décision encore sur cette contribution.</p>
         <ul class="xo-exp-avis">
-          <li v-for="a in item.avis" :key="a.name" class="xo-sticker" :data-verdict="a.verdict" style="--xo-tilt: 0deg">
-            <strong>{{ a.name }}</strong>
-            <span class="xo-verdict" :data-verdict="a.verdict">{{ verdictLabel[a.verdict] }}</span>
-            <p v-if="a.note">{{ a.note }}</p>
+          <li v-for="d in history" :key="d.id" class="xo-sticker" style="--xo-tilt: 0deg">
+            <strong>{{ d.expert_name }}</strong>
+            <span>{{ decisionLabel[d.decision] }} · {{ formatDate(d.created_at) }}</span>
+            <p v-if="d.reason">{{ d.reason }}</p>
+            <p v-if="d.fon_text_corrected" class="xo-fon" lang="fon">{{ d.fon_text_original }} → {{ d.fon_text_corrected }}</p>
           </li>
         </ul>
-        <p class="xo-exp-consensus">
-          {{ consensus.valider }} pour valider · {{ consensus.corriger }} pour corriger · {{ consensus.rejeter }} pour rejeter
+        <p class="xo-exp-help">
+          L'avis des joueurs « Gardiens » s'affichera ici quand la relecture par les joueurs sera en place.
         </p>
       </aside>
     </main>
@@ -232,3 +362,47 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
     <div class="xo-zigzag" aria-hidden="true"></div>
   </div>
 </template>
+
+<style scoped>
+.xo-exp-login {
+  max-width: 420px;
+  margin: 0 auto;
+}
+.xo-exp-login form {
+  display: grid;
+  gap: 10px;
+}
+.xo-exp-input {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 2px solid #3a4290;
+  border-radius: 12px;
+  background: #f6ecd6;
+  color: #161a3d;
+  font: inherit;
+}
+.xo-exp-input:focus-visible {
+  outline: 3px solid #f5b82e;
+  outline-offset: 2px;
+}
+.xo-exp-error {
+  margin: 0;
+  color: #ffb4a0;
+  font-weight: 700;
+}
+.xo-exp-logout {
+  margin-left: 8px;
+  padding: 2px 10px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.xo-exp-review audio {
+  width: 100%;
+}
+</style>
