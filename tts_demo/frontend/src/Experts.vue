@@ -45,6 +45,11 @@ function readToken(): string {
 
 const token = ref(readToken());
 const tokenInput = ref("");
+const showToken = ref(false);
+const heroImage = "/game-assets/images/home-hero.png"; // liée en JS : Vite ne doit pas la résoudre
+// Image de fond sous un voile indigo (liée en JS : Vite résoudrait un url() dans le CSS).
+const backdropImage =
+  "linear-gradient(160deg, rgb(22 26 61 / 0.92) 0%, rgb(35 42 99 / 0.78) 55%, rgb(224 89 42 / 0.45) 100%), url('/game-assets/images/home-hero.png')";
 const expertName = ref("");
 const loginError = ref("");
 const loading = ref(false);
@@ -265,7 +270,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="xo-page xo-exp">
     <div class="xo-zigzag" aria-hidden="true"></div>
-    <div class="xo-exp-head">
+    <div v-if="expertName" class="xo-exp-head">
       <XoLogo :size="44" />
       <div>
         <h1 class="xo-title xo-exp-h1">Espace experts</h1>
@@ -277,18 +282,52 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Connexion -->
-    <section v-if="!expertName" class="xo-exp-col xo-exp-login" aria-label="Connexion">
-      <h2 class="xo-exp-h2">Connexion</h2>
-      <p class="xo-exp-help">Entre le jeton d'expert que l'équipe t'a remis. Chaque décision est enregistrée à ton nom.</p>
-      <form @submit.prevent="login">
-        <label class="xo-exp-h3" for="expert-token">Jeton d'expert</label>
-        <input id="expert-token" v-model="tokenInput" class="xo-exp-input" type="password" autocomplete="current-password" />
-        <p v-if="loginError" class="xo-exp-error" role="alert">{{ loginError }}</p>
-        <button class="xo-btn" type="submit" :disabled="loading || !tokenInput.trim()">
-          {{ loading ? "Connexion…" : "Se connecter" }}
-        </button>
-      </form>
-    </section>
+    <div v-if="!expertName" class="xo-exp-stage">
+      <div class="xo-exp-backdrop" :style="{ backgroundImage: backdropImage }" aria-hidden="true"></div>
+      <section class="xo-exp-login-card" aria-labelledby="expert-login-title">
+        <aside class="xo-exp-login-side">
+          <XoLogo :size="56" />
+          <h2>Relis la voix<br />de ceux qui parlent fon</h2>
+          <ul>
+            <li><XoIcon name="check" /> Chaque décision est tracée à ton nom</li>
+            <li><XoIcon name="ear" /> Tu écoutes avant de valider ou corriger</li>
+            <li><XoIcon name="lock" /> Rien n'est utilisé avant ta validation</li>
+          </ul>
+          <img class="xo-exp-login-art" :src="heroImage" alt="" />
+        </aside>
+
+        <div class="xo-exp-login-main">
+          <span class="xo-exp-badge"><XoIcon name="lock" /> Accès réservé</span>
+          <h1 id="expert-login-title" class="xo-exp-login-title">Espace experts</h1>
+          <p class="xo-exp-login-lead">
+            Entre le jeton que l'équipe t'a remis pour accéder à la file de relecture.
+          </p>
+          <form @submit.prevent="login">
+            <label class="xo-exp-label" for="expert-token">Jeton d'expert</label>
+            <div class="xo-exp-field">
+              <input
+                id="expert-token"
+                v-model="tokenInput"
+                class="xo-exp-input"
+                :type="showToken ? 'text' : 'password'"
+                autocomplete="current-password"
+                placeholder="Colle ton jeton ici"
+                spellcheck="false"
+                :aria-invalid="loginError ? 'true' : undefined"
+              />
+              <button class="xo-exp-reveal" type="button" :aria-pressed="showToken" @click="showToken = !showToken">
+                {{ showToken ? "Masquer" : "Afficher" }}
+              </button>
+            </div>
+            <p v-if="loginError" class="xo-exp-error" role="alert">{{ loginError }}</p>
+            <button class="xo-exp-submit" type="submit" :disabled="loading || !tokenInput.trim()">
+              {{ loading ? "Connexion…" : "Se connecter" }}
+            </button>
+          </form>
+          <p class="xo-exp-login-note">Pas de jeton ? Demande-le à la personne qui coordonne le projet.</p>
+        </div>
+      </section>
+    </div>
 
     <main v-else class="xo-exp-grid">
       <!-- Colonne 1 : file de relecture -->
@@ -402,21 +441,210 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.xo-exp-login {
-  max-width: 420px;
-  margin: 0 auto;
+/* ---- Connexion ---- */
+.xo-exp-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: calc(100vh - 80px);
+  padding: 24px 0;
 }
-.xo-exp-login form {
+.xo-exp-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  filter: saturate(1.1);
+}
+.xo-exp-backdrop::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  backdrop-filter: blur(7px);
+}
+.xo-exp-login-card {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 1fr 1.05fr;
+  width: min(900px, 100%);
+  overflow: hidden;
+  border: 2px solid #0b0d22;
+  border-radius: 28px;
+  background: #f6ecd6;
+  color: #161a3d;
+  box-shadow: 0 10px 0 #0b0d22, 0 30px 60px rgb(0 0 0 / 0.45);
+}
+.xo-exp-login-side {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 32px 28px;
+  background: #232a63;
+  color: #f6ecd6;
+}
+.xo-exp-login-card .xo-exp-login-side h2 {
+  color: #f6ecd6;
+  text-shadow: none;
+  margin: 4px 0 0;
+  font-family: "Dela Gothic One", "Noto Sans", sans-serif;
+  font-size: 1.5rem;
+  line-height: 1.2;
+  font-weight: 400;
+}
+.xo-exp-login-side ul {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: #d9d3e8;
+  font-size: 0.95rem;
+}
+.xo-exp-login-side li {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.xo-exp-login-side li svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  color: #f5b82e;
+}
+.xo-exp-login-art {
+  width: 100%;
+  margin-top: auto;
+  border: 2px solid #0b0d22;
+  border-radius: 18px;
+  box-shadow: 0 5px 0 #0b0d22;
+}
+.xo-exp-login-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  padding: 36px 32px;
+}
+.xo-exp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: #f5b82e;
+  color: #161a3d;
+  font-size: 0.78rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.xo-exp-badge svg {
+  width: 14px;
+  height: 14px;
+}
+.xo-exp-login-card .xo-exp-login-title {
+  color: #161a3d;
+  text-shadow: none;
+  margin: 4px 0 0;
+  font-family: "Dela Gothic One", "Noto Sans", sans-serif;
+  font-size: 2rem;
+  font-weight: 400;
+  line-height: 1.1;
+}
+.xo-exp-login-lead {
+  margin: 0 0 8px;
+  color: #4a4e78;
+}
+.xo-exp-login-main form {
   display: grid;
   gap: 10px;
 }
+.xo-exp-label {
+  font-weight: 800;
+  font-size: 0.9rem;
+}
+.xo-exp-field {
+  position: relative;
+}
+.xo-exp-field .xo-exp-input {
+  padding-right: 96px;
+}
+.xo-exp-reveal {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: #232a63;
+  color: #f6ecd6;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.xo-exp-reveal:focus-visible,
+.xo-exp-submit:focus-visible {
+  outline: 3px solid #f5b82e;
+  outline-offset: 2px;
+}
+.xo-exp-submit {
+  min-height: 52px;
+  border: 2px solid #0b0d22;
+  border-radius: 999px;
+  background: #e0592a;
+  color: #fff;
+  font: inherit;
+  font-size: 1.05rem;
+  font-weight: 800;
+  box-shadow: 0 5px 0 #0b0d22;
+  cursor: pointer;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+.xo-exp-submit:hover:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: 0 3px 0 #0b0d22;
+}
+.xo-exp-submit:disabled {
+  background: #b9b6d3;
+  color: #4a4e78;
+  box-shadow: 0 5px 0 #8c89ad;
+  cursor: not-allowed;
+}
+.xo-exp-login-note {
+  margin: 4px 0 0;
+  color: #4a4e78;
+  font-size: 0.85rem;
+}
+.xo-exp-login-main .xo-exp-error {
+  color: #9a3412;
+}
+@media (max-width: 720px) {
+  .xo-exp-login-card {
+    grid-template-columns: 1fr;
+  }
+  .xo-exp-login-art {
+    display: none;
+  }
+  .xo-exp-login-side {
+    padding: 22px;
+  }
+  .xo-exp-login-main {
+    padding: 24px 22px 28px;
+  }
+}
 .xo-exp-input {
   width: 100%;
-  min-height: 44px;
-  padding: 8px 12px;
+  min-height: 48px;
+  padding: 8px 14px;
   border: 2px solid #3a4290;
-  border-radius: 12px;
-  background: #f6ecd6;
+  border-radius: 14px;
+  background: #fffdf7;
   color: #161a3d;
   font: inherit;
 }
