@@ -4,6 +4,7 @@ import FonKeyboard from "./FonKeyboard.vue";
 import { applyFonKey, type FonKey } from "./fonInput";
 import XoIcon from "./XoIcon.vue";
 import XoLogo from "./XoLogo.vue";
+import { setTheme, themePref, type ThemePref } from "./theme";
 
 // Espace experts : file de relecture réelle. Accès : <url du jeu>#/experts
 // Chaque expert a son jeton (variable serveur EXPERT_TOKENS) ; chaque décision
@@ -14,6 +15,7 @@ type Decision = "valider" | "corriger" | "rejeter";
 interface QueueItem {
   id: string;
   speaker_label: string | null;
+  domain_id: string | null;
   domain_label: string;
   french_text: string | null;
   fon_text: string | null;
@@ -149,6 +151,7 @@ async function loadQueue() {
     const data = await api<{ items: QueueItem[] }>("/experts/api/queue?limit=50");
     items.value = data.items;
     current.value = 0;
+    void loadStats();
     try {
       domainRows.value = (await api<{ domains: DomainRow[] }>("/admin/api/domains")).domains;
     } catch {
@@ -248,7 +251,7 @@ function formatDate(iso: string | null): string {
 
 function onKey(e: KeyboardEvent) {
   const tag = (e.target as HTMLElement | null)?.tagName;
-  if (!item.value || tag === "TEXTAREA" || tag === "INPUT" || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (view.value !== "queue" || !item.value || tag === "TEXTAREA" || tag === "INPUT" || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === "v") void decide("valider");
   else if (k === "c") {
@@ -257,30 +260,285 @@ function onKey(e: KeyboardEvent) {
   } else if (k === "r") void decide("rejeter");
 }
 
+// ----------------------------------------------------------- dashboard ---
+
+type View = "overview" | "queue" | "domains" | "team" | "export";
+type IconName = InstanceType<typeof XoIcon>["$props"]["name"];
+
+interface Stats {
+  totals: {
+    contributions: number;
+    to_review: number;
+    validated: number;
+    rejected: number;
+    withdrawn: number;
+    contributors: number;
+    audio_hours: number;
+    validated_audio_hours: number;
+    validation_rate: number | null;
+    auto_rejected: number;
+  };
+  by_status: Record<string, number>;
+  received_daily: { date: string; recues?: number }[];
+  decisions_daily: { date: string; valider?: number; corriger?: number; rejeter?: number }[];
+  per_expert: { name: string; decisions: number }[];
+  auto_reject_reasons: { reason: string; count: number }[];
+  recent_decisions: {
+    expert: string;
+    decision: Decision;
+    reason: string | null;
+    domain_id: string | null;
+    french_text: string | null;
+    created_at: string | null;
+  }[];
+}
+
+const VIEW_KEY = "xoExpertView";
+function readView(): View {
+  try {
+    const v = sessionStorage.getItem(VIEW_KEY);
+    if (v === "overview" || v === "queue" || v === "domains" || v === "team" || v === "export") return v;
+  } catch {
+    // stockage indisponible : on démarre sur la vue d'ensemble
+  }
+  return "overview";
+}
+
+const systemLight = ref(window.matchMedia("(prefers-color-scheme: light)").matches);
+const lightQuery = window.matchMedia("(prefers-color-scheme: light)");
+const onSystemTheme = (e: MediaQueryListEvent) => (systemLight.value = e.matches);
+const mode = computed(() => (themePref.value === "auto" ? (systemLight.value ? "light" : "dark") : themePref.value));
+const view = ref<View>(readView());
+const navOpen = ref(false);
+const stats = ref<Stats | null>(null);
+const statsError = ref("");
+const exporting = ref(false);
+const search = ref("");
+const domainFilter = ref("");
+
+const navEntries: { id: View; label: string; icon: IconName }[] = [
+  { id: "overview", label: "Vue d'ensemble", icon: "home" },
+  { id: "queue", label: "File de relecture", icon: "list" },
+  { id: "domains", label: "Domaines", icon: "building" },
+  { id: "team", label: "Activité de l'équipe", icon: "people" },
+  { id: "export", label: "Export du corpus", icon: "download" },
+];
+const themeOptions: { value: ThemePref; label: string; icon: IconName }[] = [
+  { value: "light", label: "Thème clair", icon: "sun" },
+  { value: "dark", label: "Thème sombre", icon: "moon" },
+  { value: "auto", label: "Thème automatique", icon: "auto" },
+];
+
+const decisionTone: Record<Decision, string> = { valider: "ok", corriger: "info", rejeter: "bad" };
+const STATUS_META: Record<string, { label: string; tone: string }> = {
+  valide: { label: "Validées", tone: "ok" },
+  a_valider: { label: "À valider", tone: "info" },
+  en_relecture: { label: "En relecture", tone: "info" },
+  unreviewed: { label: "Reçues", tone: "muted" },
+  "self-reviewed": { label: "Reçues (auto-relues)", tone: "muted" },
+  rejete_expert: { label: "Rejetées par un expert", tone: "bad" },
+  rejete_auto: { label: "Rejetées automatiquement", tone: "warn" },
+  retire: { label: "Retirées par l'auteur", tone: "warn" },
+};
+const REASON_LABELS: Record<string, string> = {
+  trop_court: "Enregistrement trop court",
+  trop_long: "Enregistrement trop long",
+  silence: "Aucun son",
+  trop_de_silence: "Trop de silence",
+  trop_bas: "Voix trop basse",
+  sature: "Son saturé",
+  trop_de_bruit: "Trop de bruit",
+  caracteres: "Caractères non autorisés",
+  format: "Format illisible",
+};
+const reasonLabel = (key: string) => REASON_LABELS[key] ?? key;
+
+const initials = computed(() => expertName.value.trim().slice(0, 2).toUpperCase() || "EX");
+const currentTitle = computed(() => navEntries.find((e) => e.id === view.value)?.label ?? "");
+const currentSubtitle = computed(() => {
+  switch (view.value) {
+    case "overview":
+      return `Bonjour ${expertName.value}, voici l'état du corpus.`;
+    case "queue":
+      return `${pendingTotal.value} contribution${pendingTotal.value > 1 ? "s" : ""} en attente de ta relecture.`;
+    case "domains":
+      return "Heures d'audio et phrases par domaine.";
+    case "team":
+      return "Qui relit, et pourquoi des enregistrements sont refusés.";
+    default:
+      return "Récupère les contributions validées.";
+  }
+});
+
+function goTo(next: View) {
+  view.value = next;
+  navOpen.value = false;
+  try {
+    sessionStorage.setItem(VIEW_KEY, next);
+  } catch {
+    // la vue ne sera simplement pas mémorisée
+  }
+  document.querySelector(".xo-dash-content")?.scrollTo({ top: 0 });
+}
+
+async function loadStats() {
+  try {
+    stats.value = await api<Stats>("/experts/api/stats");
+    statsError.value = "";
+  } catch (error) {
+    if (token.value) statsError.value = error instanceof Error ? error.message : "Statistiques indisponibles.";
+  }
+}
+
+async function refreshAll() {
+  try {
+    await loadQueue();
+  } catch {
+    // l'erreur est déjà affichée par api()
+  }
+}
+
+const pct = (part: number, total: number) => (total > 0 ? Math.round((part / total) * 100) : 0);
+
+const kpis = computed(() => {
+  const t = stats.value?.totals;
+  if (!t) return [];
+  return [
+    { label: "À relire", value: t.to_review, hint: "dans la file", icon: "list" as IconName, tone: "info" },
+    { label: "Validées", value: t.validated, hint: `${t.validated_audio_hours} h d'audio`, icon: "check" as IconName, tone: "ok" },
+    {
+      label: "Taux de validation",
+      value: t.validation_rate === null ? "—" : `${t.validation_rate} %`,
+      hint: `${t.rejected} rejetée${t.rejected > 1 ? "s" : ""} par un expert`,
+      icon: "star" as IconName,
+      tone: "accent",
+    },
+    { label: "Contributions", value: t.contributions, hint: `${t.audio_hours} h d'audio`, icon: "ear" as IconName, tone: "muted" },
+    { label: "Contributeurs", value: t.contributors, hint: `${t.withdrawn} retrait${t.withdrawn > 1 ? "s" : ""}`, icon: "people" as IconName, tone: "muted" },
+    { label: "Rejets automatiques", value: t.auto_rejected, hint: "audio ou texte refusé", icon: "close" as IconName, tone: "warn" },
+  ];
+});
+
+const statusSegments = computed(() => {
+  const by = stats.value?.by_status ?? {};
+  const entries = Object.entries(by).filter(([, n]) => n > 0);
+  const total = entries.reduce((sum, [, n]) => sum + n, 0);
+  return entries
+    .map(([key, count]) => ({
+      key,
+      count,
+      pct: pct(count, total),
+      label: STATUS_META[key]?.label ?? key,
+      tone: STATUS_META[key]?.tone ?? "muted",
+    }))
+    .sort((a, b) => b.count - a.count);
+});
+
+const activity = computed(() => {
+  const received = stats.value?.received_daily ?? [];
+  const decided = stats.value?.decisions_daily ?? [];
+  const days = received.map((r, i) => {
+    const d = decided[i] ?? { date: r.date };
+    return {
+      date: r.date,
+      recv: r.recues ?? 0,
+      dec: (d.valider ?? 0) + (d.corriger ?? 0) + (d.rejeter ?? 0),
+    };
+  });
+  const max = Math.max(1, ...days.map((d) => Math.max(d.recv, d.dec)));
+  const niceMax = max <= 4 ? 4 : Math.ceil(max / 4) * 4;
+  const top = 14;
+  const bottom = 236;
+  const scale = (n: number) => ((bottom - top) * n) / niceMax;
+  const step = (996 - 40) / Math.max(1, days.length);
+  const bars = days.map((d, i) => {
+    const recvH = d.recv ? Math.max(3, scale(d.recv)) : 0;
+    const decH = d.dec ? Math.max(3, scale(d.dec)) : 0;
+    const date = new Date(`${d.date}T00:00:00`);
+    return {
+      date: d.date,
+      x: 40 + i * step + (step - 42) / 2,
+      recvH,
+      decH,
+      recvY: bottom - recvH,
+      decY: bottom - decH,
+      short: date.toLocaleDateString("fr-FR", { day: "numeric", month: "numeric" }),
+      showLabel: i % 2 === 0,
+      title: `${date.toLocaleDateString("fr-FR", { day: "numeric", month: "long" })} : ${d.recv} reçue(s), ${d.dec} décision(s)`,
+    };
+  });
+  const grid = [0, 1, 2, 3, 4].map((n) => ({ y: bottom - ((bottom - top) * n) / 4, value: Math.round((niceMax * n) / 4) }));
+  const total = days.reduce((s, d) => s + d.recv + d.dec, 0);
+  return {
+    bars,
+    grid,
+    hasData: total > 0,
+    label: `Contributions reçues et décisions d'experts par jour sur 14 jours : ${days.reduce((s, d) => s + d.recv, 0)} reçues, ${days.reduce((s, d) => s + d.dec, 0)} décisions.`,
+  };
+});
+
+const domainView = computed(() =>
+  domainRows.value.map((d) => ({ ...d, pct: pct(d.validated, d.contributions) })),
+);
+const topDomains = computed(() =>
+  [...domainView.value].sort((a, b) => b.contributions - a.contributions).slice(0, 6),
+);
+const domainName = (id: string | null) => domainRows.value.find((d) => d.domain_id === id)?.label ?? "Phrase libre";
+const maxExpert = computed(() => Math.max(1, ...(stats.value?.per_expert.map((e) => e.decisions) ?? [1])));
+const maxReason = computed(() => Math.max(1, ...(stats.value?.auto_reject_reasons.map((r) => r.count) ?? [1])));
+
+const queueDomains = computed(() => {
+  const seen = new Map<string, string>();
+  for (const it of items.value) seen.set(it.domain_id ?? "", it.domain_label);
+  return [...seen.entries()].map(([id, label]) => ({ id, label }));
+});
+const filteredItems = computed(() => {
+  const q = search.value.trim().toLowerCase();
+  return items.value.filter(
+    (it) =>
+      (!domainFilter.value || (it.domain_id ?? "") === domainFilter.value) &&
+      (!q || [it.french_text, it.fon_text, it.speaker_label, it.domain_label].some((x) => (x ?? "").toLowerCase().includes(q))),
+  );
+});
+
+function selectItem(id: string) {
+  const index = items.value.findIndex((x) => x.id === id);
+  if (index >= 0) current.value = index;
+}
+
+async function downloadCorpus() {
+  exporting.value = true;
+  try {
+    const data = await api<{ count: number; items: unknown[] }>("/experts/api/export");
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `corpus-valide-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    say(`${data.count} contribution${data.count > 1 ? "s" : ""} exportée${data.count > 1 ? "s" : ""}.`);
+  } catch (error) {
+    say(error instanceof Error ? error.message : "Export impossible.");
+  } finally {
+    exporting.value = false;
+  }
+}
+
 onMounted(() => {
   window.addEventListener("keydown", onKey);
+  lightQuery.addEventListener("change", onSystemTheme);
   if (token.value) void loadQueue().catch(() => undefined);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKey);
+  lightQuery.removeEventListener("change", onSystemTheme);
   revokeAudio();
 });
 </script>
 
 <template>
-  <div class="xo-page xo-exp">
-    <div class="xo-zigzag" aria-hidden="true"></div>
-    <div v-if="expertName" class="xo-exp-head">
-      <XoLogo :size="44" />
-      <div>
-        <h1 class="xo-title xo-exp-h1">Espace experts</h1>
-        <p v-if="expertName" class="xo-exp-sub">
-          {{ expertName }} · {{ pendingTotal }} à relire
-          <button class="xo-exp-logout" type="button" @click="logout()">Se déconnecter</button>
-        </p>
-      </div>
-    </div>
-
+  <div class="xo-exp" :class="{ 'xo-page': !expertName }">
     <!-- Connexion -->
     <div v-if="!expertName" class="xo-exp-stage">
       <div class="xo-exp-backdrop" :style="{ backgroundImage: backdropImage }" aria-hidden="true"></div>
@@ -329,114 +587,341 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
-    <main v-else class="xo-exp-grid">
-      <!-- Colonne 1 : file de relecture -->
-      <nav class="xo-exp-col" aria-label="File de relecture">
-        <h2 class="xo-exp-h2">File</h2>
-        <p v-if="!items.length" class="xo-exp-help">Rien à relire pour le moment.</p>
-        <ul class="xo-exp-queue">
-          <li v-for="(it, idx) in items" :key="it.id">
-            <button
-              type="button"
-              :class="{ 'is-current': idx === current }"
-              :aria-current="idx === current ? 'true' : undefined"
-              @click="current = idx"
-            >
-              <strong>{{ it.speaker_label || "Anonyme" }}</strong>
-              <small>{{ it.domain_label }} · {{ formatDate(it.created_at) }}</small>
-              <span class="xo-status" data-status="expert">À valider</span>
-            </button>
-          </li>
-        </ul>
-        <button class="xo-btn xo-btn--secondary" type="button" :disabled="loading" @click="loadQueue">
-          <XoIcon name="redo" /> Actualiser
-        </button>
-      </nav>
+    <!-- ===================== DASHBOARD ===================== -->
+    <div v-else class="xo-dash" :class="{ 'is-nav-open': navOpen }" :data-mode="mode">
+      <div class="xo-dash-scrim" aria-hidden="true" @click="navOpen = false"></div>
 
-      <!-- Colonne 2 : relecture -->
-      <section v-if="item" class="xo-exp-col xo-exp-review" aria-label="Relecture">
-        <h2 class="xo-exp-h2">{{ item.domain_label }}</h2>
-        <p class="xo-exp-french">{{ item.french_text }}</p>
-
-        <div class="xo-exp-audio" role="group" aria-label="Audio">
-          <audio v-if="audioUrl" :src="audioUrl" controls preload="metadata" aria-label="Écouter la contribution"></audio>
-          <small v-else-if="audioError">{{ audioError }}</small>
-          <small v-else-if="!item.has_human_audio">Pas d'audio pour cette contribution.</small>
-          <small v-else>Chargement de l'audio…</small>
+      <!-- Menu latéral -->
+      <aside class="xo-dash-side" aria-label="Navigation principale">
+        <div class="xo-dash-brand">
+          <XoLogo :size="38" />
+          <div>
+            <strong>Le carnet des voix</strong>
+            <small>Espace experts</small>
+          </div>
         </div>
 
-        <h3 class="xo-exp-h3">Texte en fon du contributeur</h3>
-        <p v-if="item.fon_text" class="xo-exp-french xo-fon" lang="fon">{{ item.fon_text }}</p>
-        <p v-else class="xo-exp-help">Contribution à l'oral seulement : aucun texte écrit.</p>
+        <nav class="xo-dash-nav">
+          <p class="xo-dash-nav-title">Pilotage</p>
+          <button
+            v-for="entry in navEntries"
+            :key="entry.id"
+            type="button"
+            class="xo-dash-link"
+            :class="{ 'is-active': view === entry.id }"
+            :aria-current="view === entry.id ? 'page' : undefined"
+            @click="goTo(entry.id)"
+          >
+            <XoIcon :name="entry.icon" />
+            <span>{{ entry.label }}</span>
+            <b v-if="entry.id === 'queue' && pendingTotal" class="xo-dash-pill">{{ pendingTotal }}</b>
+          </button>
+        </nav>
 
-        <h3 class="xo-exp-h3"><label for="expert-correction">Correction (si besoin)</label></h3>
-        <textarea
-          id="expert-correction"
-          ref="textarea"
-          v-model="correction"
-          class="xo-fon xo-exp-textarea"
-          lang="fon"
-          rows="3"
-          placeholder="Écris la version corrigée en fon…"
-        ></textarea>
-        <FonKeyboard @key="onFonKey" />
-
-        <h3 class="xo-exp-h3"><label for="expert-reason">Raison (obligatoire pour rejeter)</label></h3>
-        <input id="expert-reason" v-model="reason" class="xo-exp-input" type="text" maxlength="500" placeholder="Ex. : bruit de fond, phrase coupée, mauvais ton…" />
-
-        <p v-if="formError" class="xo-exp-error" role="alert">{{ formError }}</p>
-        <div class="xo-exp-actions" role="group" aria-label="Décision">
-          <button class="xo-btn" type="button" :disabled="sending" @click="decide('valider')"><XoIcon name="check" /> Valider <kbd>V</kbd></button>
-          <button class="xo-btn xo-btn--secondary" type="button" :disabled="sending" @click="decide('corriger')"><XoIcon name="pen" /> Corriger <kbd>C</kbd></button>
-          <button class="xo-btn xo-btn--secondary xo-exp-reject" type="button" :disabled="sending" @click="decide('rejeter')"><XoIcon name="close" /> Rejeter <kbd>R</kbd></button>
+        <div class="xo-dash-side-foot">
+          <div class="xo-dash-user">
+            <span class="xo-dash-avatar" aria-hidden="true">{{ initials }}</span>
+            <div>
+              <strong>{{ expertName }}</strong>
+              <small>Expert relecteur</small>
+            </div>
+          </div>
+          <button class="xo-dash-link xo-dash-link--quiet" type="button" @click="logout()">
+            <XoIcon name="back" /><span>Se déconnecter</span>
+          </button>
         </div>
-      </section>
-      <section v-else class="xo-exp-col xo-exp-review" aria-label="Relecture">
-        <h2 class="xo-exp-h2">Tout est relu</h2>
-        <p class="xo-exp-help">La file est vide. Reviens plus tard ou appuie sur « Actualiser ».</p>
-      </section>
-
-      <!-- Colonne 3 : trace des décisions -->
-      <aside class="xo-exp-col" aria-label="Historique">
-        <h2 class="xo-exp-h2">Historique</h2>
-        <p v-if="!history.length" class="xo-exp-help">Aucune décision encore sur cette contribution.</p>
-        <ul class="xo-exp-avis">
-          <li v-for="d in history" :key="d.id" class="xo-sticker" style="--xo-tilt: 0deg">
-            <strong>{{ d.expert_name }}</strong>
-            <span>{{ decisionLabel[d.decision] }} · {{ formatDate(d.created_at) }}</span>
-            <p v-if="d.reason">{{ d.reason }}</p>
-            <p v-if="d.fon_text_corrected" class="xo-fon" lang="fon">{{ d.fon_text_original }} → {{ d.fon_text_corrected }}</p>
-          </li>
-        </ul>
-        <p class="xo-exp-help">
-          L'avis des joueurs « Gardiens » s'affichera ici quand la relecture par les joueurs sera en place.
-        </p>
       </aside>
-    </main>
 
-    <section v-if="expertName && domainRows.length" class="xo-exp-col xo-exp-domains" aria-label="Domaines">
-      <h2 class="xo-exp-h2">Domaines</h2>
-      <p class="xo-exp-help">Heures d'audio reçues et validées. Un domaine « en retard » a moins de la moitié de la moyenne : bon candidat pour une mission bonus.</p>
-      <table class="xo-exp-table">
-        <thead>
-          <tr><th>Domaine</th><th>Phrases</th><th>Reçues</th><th>Validées</th><th>Audio (h)</th><th>Validé (h)</th><th></th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="d in domainRows" :key="d.domain_id">
-            <th scope="row">{{ d.label }}</th>
-            <td>{{ d.phrases_available }}</td>
-            <td>{{ d.contributions }}</td>
-            <td>{{ d.validated }}</td>
-            <td>{{ d.audio_hours.toFixed(2) }}</td>
-            <td>{{ d.validated_audio_hours.toFixed(2) }}</td>
-            <td><span v-if="d.behind" class="xo-status" data-status="relecture">En retard</span></td>
-          </tr>
-        </tbody>
-      </table>
-    </section>
+      <!-- Zone principale -->
+      <div class="xo-dash-main">
+        <header class="xo-dash-top">
+          <button class="xo-dash-iconbtn xo-dash-burger" type="button" aria-label="Ouvrir le menu" @click="navOpen = true">
+            <XoIcon name="menu" />
+          </button>
+          <div class="xo-dash-heading">
+            <h1>{{ currentTitle }}</h1>
+            <p>{{ currentSubtitle }}</p>
+          </div>
+          <div class="xo-dash-tools">
+            <button class="xo-dash-iconbtn" type="button" :disabled="loading" aria-label="Actualiser les données" title="Actualiser" @click="refreshAll">
+              <XoIcon name="redo" :class="{ 'is-spinning': loading }" />
+            </button>
+            <div class="xo-dash-theme" role="group" aria-label="Thème d'affichage">
+              <button
+                v-for="opt in themeOptions"
+                :key="opt.value"
+                type="button"
+                :class="{ 'is-on': themePref === opt.value }"
+                :aria-pressed="themePref === opt.value"
+                :aria-label="opt.label"
+                :title="opt.label"
+                @click="setTheme(opt.value)"
+              >
+                <XoIcon :name="opt.icon" />
+              </button>
+            </div>
+          </div>
+        </header>
 
-    <p v-if="toast" class="xo-exp-toast" role="status">{{ toast }}</p>
-    <div class="xo-zigzag" aria-hidden="true"></div>
+        <main class="xo-dash-content" tabindex="-1">
+          <!-- ---------- Vue d'ensemble ---------- -->
+          <template v-if="view === 'overview'">
+            <p v-if="statsError" class="xo-dash-alert" role="alert">{{ statsError }}</p>
+
+            <section class="xd-kpis" aria-label="Indicateurs clés">
+              <article v-for="k in kpis" :key="k.label" class="xd-kpi" :data-tone="k.tone">
+                <span class="xd-kpi-icon"><XoIcon :name="k.icon" /></span>
+                <div>
+                  <small>{{ k.label }}</small>
+                  <strong>{{ k.value }}</strong>
+                  <span class="xd-kpi-hint">{{ k.hint }}</span>
+                </div>
+              </article>
+            </section>
+
+            <div class="xo-dash-grid">
+              <section class="xd-card xd-card--wide" aria-labelledby="chart-activity">
+                <header class="xd-card-head">
+                  <h2 id="chart-activity">Activité sur 14 jours</h2>
+                  <ul class="xd-legend">
+                    <li><i class="sw sw--recv"></i> Contributions reçues</li>
+                    <li><i class="sw sw--dec"></i> Décisions d'experts</li>
+                  </ul>
+                </header>
+                <p v-if="!activity.hasData" class="xd-empty">Pas encore d'activité sur cette période.</p>
+                <svg v-else class="xd-chart" viewBox="0 0 1000 260" role="img" :aria-label="activity.label">
+                  <g class="xd-chart-grid">
+                    <template v-for="g in activity.grid" :key="g.y">
+                      <line x1="40" x2="996" :y1="g.y" :y2="g.y" />
+                      <text x="32" :y="g.y + 4" text-anchor="end">{{ g.value }}</text>
+                    </template>
+                  </g>
+                  <g v-for="bar in activity.bars" :key="bar.date">
+                    <rect class="bar-recv" :x="bar.x" :y="bar.recvY" width="20" :height="bar.recvH" rx="4"><title>{{ bar.title }}</title></rect>
+                    <rect class="bar-dec" :x="bar.x + 22" :y="bar.decY" width="20" :height="bar.decH" rx="3"><title>{{ bar.title }}</title></rect>
+                    <text v-if="bar.showLabel" class="xd-chart-x" :x="bar.x + 21" y="254" text-anchor="middle">{{ bar.short }}</text>
+                  </g>
+                </svg>
+              </section>
+
+              <section class="xd-card" aria-labelledby="chart-status">
+                <header class="xd-card-head"><h2 id="chart-status">Répartition par statut</h2></header>
+                <p v-if="!statusSegments.length" class="xd-empty">Aucune contribution pour le moment.</p>
+                <template v-else>
+                  <div class="xd-stack" role="img" :aria-label="statusSegments.map((s) => `${s.label} : ${s.count}`).join(', ')">
+                    <span v-for="s in statusSegments" :key="s.key" :style="{ flexGrow: s.count }" :data-tone="s.tone"></span>
+                  </div>
+                  <ul class="xd-status-list">
+                    <li v-for="s in statusSegments" :key="s.key">
+                      <i class="sw" :data-tone="s.tone"></i>
+                      <span>{{ s.label }}</span>
+                      <b>{{ s.count }}</b>
+                      <small>{{ s.pct }} %</small>
+                    </li>
+                  </ul>
+                </template>
+              </section>
+
+              <section class="xd-card" aria-labelledby="chart-domains">
+                <header class="xd-card-head">
+                  <h2 id="chart-domains">Domaines</h2>
+                  <button class="xd-link" type="button" @click="goTo('domains')">Tout voir</button>
+                </header>
+                <ul class="xd-bars">
+                  <li v-for="d in topDomains" :key="d.domain_id">
+                    <div class="xd-bars-row"><span>{{ d.label }}</span><b>{{ d.validated }}/{{ d.contributions }}</b></div>
+                    <div class="xd-meter" role="progressbar" :aria-valuenow="d.pct" aria-valuemin="0" aria-valuemax="100" :aria-label="`Validées ${d.label}`">
+                      <span :style="{ width: d.pct + '%' }"></span>
+                    </div>
+                  </li>
+                </ul>
+                <p v-if="!topDomains.length" class="xd-empty">Aucune donnée de domaine.</p>
+              </section>
+
+              <section class="xd-card xd-card--wide" aria-labelledby="recent-title">
+                <header class="xd-card-head">
+                  <h2 id="recent-title">Dernières décisions</h2>
+                  <button class="xd-link" type="button" @click="goTo('team')">Activité de l'équipe</button>
+                </header>
+                <p v-if="!stats?.recent_decisions.length" class="xd-empty">Aucune décision enregistrée.</p>
+                <ul v-else class="xd-feed">
+                  <li v-for="(r, i) in stats.recent_decisions.slice(0, 6)" :key="i">
+                    <span class="xd-badge" :data-tone="decisionTone[r.decision]">{{ decisionLabel[r.decision] }}</span>
+                    <div>
+                      <p>{{ r.french_text || "Contribution" }}</p>
+                      <small>{{ r.expert }} · {{ domainName(r.domain_id) }} · {{ formatDate(r.created_at) }}</small>
+                    </div>
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </template>
+
+          <!-- ---------- File de relecture ---------- -->
+          <div v-else-if="view === 'queue'" class="xd-review-layout">
+            <section class="xd-card xd-queue" aria-label="File de relecture">
+              <header class="xd-card-head">
+                <h2>À relire <span class="xd-count">{{ filteredItems.length }}</span></h2>
+              </header>
+              <div class="xd-filters">
+                <input v-model="search" class="xd-field" type="search" placeholder="Rechercher…" aria-label="Rechercher dans la file" />
+                <select v-model="domainFilter" class="xd-field" aria-label="Filtrer par domaine">
+                  <option value="">Tous les domaines</option>
+                  <option v-for="d in queueDomains" :key="d.id" :value="d.id">{{ d.label }}</option>
+                </select>
+              </div>
+              <p v-if="!filteredItems.length" class="xd-empty">{{ items.length ? "Aucun résultat pour ce filtre." : "Rien à relire pour le moment." }}</p>
+              <ul class="xd-queue-list">
+                <li v-for="it in filteredItems" :key="it.id">
+                  <button type="button" :class="{ 'is-current': item?.id === it.id }" :aria-current="item?.id === it.id ? 'true' : undefined" @click="selectItem(it.id)">
+                    <strong>{{ it.french_text || "Contribution orale" }}</strong>
+                    <small>{{ it.domain_label }} · {{ it.speaker_label || "Anonyme" }}</small>
+                    <small>{{ formatDate(it.created_at) }}</small>
+                  </button>
+                </li>
+              </ul>
+            </section>
+
+            <section v-if="item" class="xd-card xd-review" aria-label="Relecture">
+              <header class="xd-card-head">
+                <h2>{{ item.domain_label }}</h2>
+                <span class="xd-badge" data-tone="info">{{ item.has_human_audio ? "Avec audio" : "Sans audio" }}</span>
+              </header>
+              <blockquote class="xd-quote">{{ item.french_text }}</blockquote>
+
+              <div class="xd-audio" role="group" aria-label="Audio">
+                <audio v-if="audioUrl" :src="audioUrl" controls preload="metadata" aria-label="Écouter la contribution"></audio>
+                <small v-else-if="audioError">{{ audioError }}</small>
+                <small v-else-if="!item.has_human_audio">Pas d'audio pour cette contribution.</small>
+                <small v-else>Chargement de l'audio…</small>
+              </div>
+
+              <h3 class="xd-label">Texte en fon du contributeur</h3>
+              <p v-if="item.fon_text" class="xd-fontext xo-fon" lang="fon">{{ item.fon_text }}</p>
+              <p v-else class="xd-muted">Contribution à l'oral seulement : aucun texte écrit.</p>
+
+              <h3 class="xd-label"><label for="expert-correction">Correction (si besoin)</label></h3>
+              <textarea id="expert-correction" ref="textarea" v-model="correction" class="xd-field xo-fon" lang="fon" rows="3" placeholder="Écris la version corrigée en fon…"></textarea>
+              <FonKeyboard @key="onFonKey" />
+
+              <h3 class="xd-label"><label for="expert-reason">Raison (obligatoire pour rejeter)</label></h3>
+              <input id="expert-reason" v-model="reason" class="xd-field" type="text" maxlength="500" placeholder="Ex. : bruit de fond, phrase coupée, mauvais ton…" />
+
+              <p v-if="formError" class="xo-dash-alert" role="alert">{{ formError }}</p>
+              <div class="xd-actions" role="group" aria-label="Décision">
+                <button class="xd-btn xd-btn--ok" type="button" :disabled="sending" @click="decide('valider')"><XoIcon name="check" /> Valider <kbd>V</kbd></button>
+                <button class="xd-btn xd-btn--ghost" type="button" :disabled="sending" @click="decide('corriger')"><XoIcon name="pen" /> Corriger <kbd>C</kbd></button>
+                <button class="xd-btn xd-btn--bad" type="button" :disabled="sending" @click="decide('rejeter')"><XoIcon name="close" /> Rejeter <kbd>R</kbd></button>
+              </div>
+            </section>
+            <section v-else class="xd-card xd-review xd-review--empty" aria-label="Relecture">
+              <XoIcon name="check" />
+              <h2>Tout est relu</h2>
+              <p class="xd-muted">La file est vide. Reviens plus tard ou actualise.</p>
+            </section>
+
+            <aside class="xd-card xd-history" aria-label="Historique">
+              <header class="xd-card-head"><h2>Historique</h2></header>
+              <p v-if="!history.length" class="xd-muted">Aucune décision encore sur cette contribution.</p>
+              <ul class="xd-feed">
+                <li v-for="d in history" :key="d.id">
+                  <span class="xd-badge" :data-tone="decisionTone[d.decision]">{{ decisionLabel[d.decision] }}</span>
+                  <div>
+                    <p><strong>{{ d.expert_name }}</strong> · {{ formatDate(d.created_at) }}</p>
+                    <p v-if="d.reason" class="xd-muted">{{ d.reason }}</p>
+                    <p v-if="d.fon_text_corrected" class="xo-fon" lang="fon">{{ d.fon_text_original }} → {{ d.fon_text_corrected }}</p>
+                  </div>
+                </li>
+              </ul>
+              <p class="xd-muted xd-history-note">L'avis des joueurs « Gardiens » s'affichera ici quand la relecture par les joueurs sera en place.</p>
+            </aside>
+          </div>
+
+          <!-- ---------- Domaines ---------- -->
+          <section v-else-if="view === 'domains'" class="xd-card" aria-labelledby="domains-title">
+            <header class="xd-card-head">
+              <h2 id="domains-title">Avancement par domaine</h2>
+              <span class="xd-muted">Un domaine « en retard » a moins de la moitié de la moyenne : bon candidat pour une mission bonus.</span>
+            </header>
+            <p v-if="!domainView.length" class="xd-empty">Aucune donnée de domaine.</p>
+            <div v-else class="xd-table-wrap">
+              <table class="xd-table">
+                <thead>
+                  <tr><th>Domaine</th><th>Phrases</th><th>Reçues</th><th>Validées</th><th>Audio (h)</th><th>Validé (h)</th><th class="xd-col-bar">Validation</th><th></th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="d in domainView" :key="d.domain_id">
+                    <th scope="row">{{ d.label }}</th>
+                    <td>{{ d.phrases_available }}</td>
+                    <td>{{ d.contributions }}</td>
+                    <td>{{ d.validated }}</td>
+                    <td>{{ d.audio_hours.toFixed(2) }}</td>
+                    <td>{{ d.validated_audio_hours.toFixed(2) }}</td>
+                    <td class="xd-col-bar">
+                      <div class="xd-meter" role="progressbar" :aria-valuenow="d.pct" aria-valuemin="0" aria-valuemax="100" :aria-label="`Validées ${d.label}`"><span :style="{ width: d.pct + '%' }"></span></div>
+                    </td>
+                    <td><span v-if="d.behind" class="xd-badge" data-tone="warn">En retard</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- ---------- Équipe ---------- -->
+          <div v-else-if="view === 'team'" class="xo-dash-grid">
+            <section class="xd-card" aria-labelledby="team-title">
+              <header class="xd-card-head"><h2 id="team-title">Décisions par expert</h2></header>
+              <p v-if="!stats?.per_expert.length" class="xd-empty">Aucune décision enregistrée.</p>
+              <ul class="xd-bars">
+                <li v-for="e in stats?.per_expert ?? []" :key="e.name">
+                  <div class="xd-bars-row"><span>{{ e.name }}</span><b>{{ e.decisions }}</b></div>
+                  <div class="xd-meter"><span :style="{ width: Math.round((e.decisions / maxExpert) * 100) + '%' }"></span></div>
+                </li>
+              </ul>
+            </section>
+            <section class="xd-card" aria-labelledby="reasons-title">
+              <header class="xd-card-head"><h2 id="reasons-title">Rejets automatiques</h2></header>
+              <p v-if="!stats?.auto_reject_reasons.length" class="xd-empty">Aucun rejet automatique enregistré.</p>
+              <ul class="xd-bars">
+                <li v-for="r in stats?.auto_reject_reasons ?? []" :key="r.reason">
+                  <div class="xd-bars-row"><span>{{ reasonLabel(r.reason) }}</span><b>{{ r.count }}</b></div>
+                  <div class="xd-meter" data-tone="warn"><span :style="{ width: Math.round((r.count / maxReason) * 100) + '%' }"></span></div>
+                </li>
+              </ul>
+            </section>
+            <section class="xd-card xd-card--wide" aria-labelledby="feed-title">
+              <header class="xd-card-head"><h2 id="feed-title">Journal des décisions</h2></header>
+              <p v-if="!stats?.recent_decisions.length" class="xd-empty">Aucune décision enregistrée.</p>
+              <ul v-else class="xd-feed">
+                <li v-for="(r, i) in stats.recent_decisions" :key="i">
+                  <span class="xd-badge" :data-tone="decisionTone[r.decision]">{{ decisionLabel[r.decision] }}</span>
+                  <div>
+                    <p>{{ r.french_text || "Contribution" }}</p>
+                    <small>{{ r.expert }} · {{ domainName(r.domain_id) }} · {{ formatDate(r.created_at) }}<template v-if="r.reason"> · « {{ r.reason }} »</template></small>
+                  </div>
+                </li>
+              </ul>
+            </section>
+          </div>
+
+          <!-- ---------- Export ---------- -->
+          <section v-else-if="view === 'export'" class="xd-card xd-export" aria-labelledby="export-title">
+            <header class="xd-card-head"><h2 id="export-title">Exporter le corpus validé</h2></header>
+            <p>Seules les contributions au statut <b>Validé</b> sont exportées, avec le texte corrigé par l'expert quand il existe. Les contributions retirées par leur auteur n'en font jamais partie.</p>
+            <ul class="xd-export-facts">
+              <li><strong>{{ stats?.totals.validated ?? 0 }}</strong><span>contributions validées</span></li>
+              <li><strong>{{ stats?.totals.validated_audio_hours ?? 0 }}</strong><span>heures d'audio validées</span></li>
+            </ul>
+            <button class="xd-btn xd-btn--primary" type="button" :disabled="exporting" @click="downloadCorpus">
+              <XoIcon name="download" /> {{ exporting ? "Préparation…" : "Télécharger le corpus (JSON)" }}
+            </button>
+            <p class="xd-muted">Les fichiers audio se copient avec le script <code>export_corpus.py</code> sur le serveur.</p>
+          </section>
+        </main>
+      </div>
+
+      <p v-if="toast" class="xd-toast" role="status">{{ toast }}</p>
+    </div>
   </div>
 </template>
 
@@ -657,22 +1142,850 @@ onBeforeUnmount(() => {
   color: #ffb4a0;
   font-weight: 700;
 }
-.xo-exp-logout {
-  margin-left: 8px;
-  padding: 2px 10px;
-  border: 1px solid currentColor;
-  border-radius: 999px;
-  background: transparent;
-  color: inherit;
+
+/* ================= Dashboard ================= */
+.xo-dash {
+  --d-bg: #0e1130;
+  --d-side: #12163b;
+  --d-surface: #191e4a;
+  --d-surface-2: #212859;
+  --d-border: #2e3780;
+  --d-text: #f6ecd6;
+  --d-muted: #b9b6d3;
+  --d-accent: #f5b82e;
+  --d-accent-ink: #161a3d;
+  --d-primary: #e0592a;
+  --d-ok: #4ade80;
+  --d-info: #7aa2ff;
+  --d-warn: #f5b82e;
+  --d-bad: #ff7a6b;
+  --d-shadow: 0 1px 0 rgb(255 255 255 / 0.04) inset, 0 8px 24px rgb(0 0 0 / 0.28);
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  grid-template-columns: 264px minmax(0, 1fr);
+  background: var(--d-bg);
+  color: var(--d-text);
+  font-family: "Noto Sans", system-ui, sans-serif;
+  font-size: 15px;
+}
+.xo-dash[data-mode="light"] {
+  --d-bg: #f3eddf;
+  --d-side: #fffdf7;
+  --d-surface: #fffdf7;
+  --d-surface-2: #f6efdf;
+  --d-border: #e2d8bf;
+  --d-text: #161a3d;
+  --d-muted: #5b5f86;
+  --d-accent: #e0592a;
+  --d-accent-ink: #ffffff;
+  --d-primary: #e0592a;
+  --d-ok: #15803d;
+  --d-info: #2f52c9;
+  --d-warn: #b45309;
+  --d-bad: #c2321f;
+  --d-shadow: 0 1px 2px rgb(22 26 61 / 0.06), 0 8px 24px rgb(22 26 61 / 0.07);
+}
+.xo-dash *,
+.xo-dash *::before,
+.xo-dash *::after {
+  box-sizing: border-box;
+}
+.xo-dash button {
   font: inherit;
-  font-size: 12px;
+  color: inherit;
+}
+.xo-dash :focus-visible {
+  outline: 3px solid var(--d-accent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+/* Menu latéral */
+.xo-dash-side {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 20px 14px;
+  overflow-y: auto;
+  border-right: 1px solid var(--d-border);
+  background: var(--d-side);
+}
+.xo-dash-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 8px;
+}
+.xo-dash-brand strong {
+  display: block;
+  font-size: 0.98rem;
+  line-height: 1.2;
+}
+.xo-dash-brand small {
+  color: var(--d-muted);
+  font-size: 0.78rem;
+}
+.xo-dash-nav {
+  display: grid;
+  gap: 4px;
+}
+.xo-dash-nav-title {
+  margin: 0 10px 6px;
+  color: var(--d-muted);
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.xo-dash-link {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--d-muted);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.xo-dash-link svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+.xo-dash-link:hover {
+  background: var(--d-surface-2);
+  color: var(--d-text);
+}
+.xo-dash-link.is-active {
+  background: var(--d-accent);
+  color: var(--d-accent-ink);
+  font-weight: 800;
+}
+.xo-dash-pill {
+  margin-left: auto;
+  min-width: 26px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--d-primary);
+  color: #fff;
+  font-size: 0.75rem;
+  text-align: center;
+}
+.xo-dash-side-foot {
+  display: grid;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid var(--d-border);
+}
+.xo-dash-user {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+}
+.xo-dash-user strong {
+  display: block;
+  line-height: 1.2;
+}
+.xo-dash-user small {
+  color: var(--d-muted);
+}
+.xo-dash-avatar {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--d-primary);
+  color: #fff;
+  font-size: 0.85rem;
+  font-weight: 800;
+}
+
+/* Barre du haut */
+.xo-dash-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.xo-dash-top {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 28px;
+  border-bottom: 1px solid var(--d-border);
+  background: var(--d-bg);
+}
+.xo-dash-heading {
+  min-width: 0;
+  flex: 1;
+}
+.xo-dash-heading h1 {
+  margin: 0;
+  font-family: "Dela Gothic One", "Noto Sans", sans-serif;
+  font-size: 1.45rem;
+  font-weight: 400;
+  line-height: 1.15;
+  color: var(--d-text);
+  text-shadow: none;
+  text-transform: none;
+}
+.xo-dash-heading p {
+  margin: 2px 0 0;
+  color: var(--d-muted);
+  font-size: 0.88rem;
+}
+.xo-dash-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.xo-dash-iconbtn {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--d-border);
+  border-radius: 12px;
+  background: var(--d-surface);
   cursor: pointer;
 }
-.xo-exp-review audio {
+.xo-dash-iconbtn svg {
+  width: 20px;
+  height: 20px;
+}
+.xo-dash-iconbtn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.xo-dash-burger {
+  display: none;
+}
+.is-spinning {
+  animation: xd-spin 0.9s linear infinite;
+}
+@keyframes xd-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.xo-dash-theme {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--d-border);
+  border-radius: 12px;
+  background: var(--d-surface);
+}
+.xo-dash-theme button {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 32px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--d-muted);
+  cursor: pointer;
+}
+.xo-dash-theme button svg {
+  width: 18px;
+  height: 18px;
+}
+.xo-dash-theme button.is-on {
+  background: var(--d-accent);
+  color: var(--d-accent-ink);
+}
+
+/* Contenu : c'est LUI qui défile */
+.xo-dash-content {
+  flex: 1;
+  min-height: 0;
+  padding: 24px 28px 40px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
+  outline: none;
+}
+
+/* Cartes et KPI */
+.xd-card {
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid var(--d-border);
+  border-radius: 18px;
+  background: var(--d-surface);
+  box-shadow: var(--d-shadow);
+}
+.xd-card-head {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 14px;
+}
+.xd-card-head h2 {
+  margin: 0;
+  font-size: 1.02rem;
+  font-weight: 800;
+  color: var(--d-text);
+}
+.xd-count {
+  margin-left: 6px;
+  padding: 1px 9px;
+  border-radius: 999px;
+  background: var(--d-surface-2);
+  color: var(--d-muted);
+  font-size: 0.8rem;
+}
+.xd-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 14px;
+  margin-bottom: 18px;
+}
+.xd-kpi {
+  --tone: var(--d-muted);
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  padding: 16px;
+  border: 1px solid var(--d-border);
+  border-radius: 18px;
+  background: var(--d-surface);
+  box-shadow: var(--d-shadow);
+}
+.xd-kpi[data-tone="ok"] { --tone: var(--d-ok); }
+.xd-kpi[data-tone="info"] { --tone: var(--d-info); }
+.xd-kpi[data-tone="warn"] { --tone: var(--d-warn); }
+.xd-kpi[data-tone="accent"] { --tone: var(--d-primary); }
+.xd-kpi-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--tone) 18%, transparent);
+  color: var(--tone);
+}
+.xd-kpi-icon svg {
+  width: 24px;
+  height: 24px;
+}
+.xd-kpi small {
+  display: block;
+  color: var(--d-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.xd-kpi strong {
+  display: block;
+  font-size: 1.75rem;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+.xd-kpi-hint {
+  color: var(--d-muted);
+  font-size: 0.78rem;
+}
+.xo-dash-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.xd-card--wide {
+  grid-column: 1 / -1;
+}
+
+/* Graphiques */
+.xd-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 300px;
+}
+.xd-chart-grid line {
+  stroke: var(--d-border);
+  stroke-dasharray: 3 4;
+}
+.xd-chart text {
+  fill: var(--d-muted);
+  font-size: 12px;
+}
+.bar-recv { fill: var(--d-info); }
+.bar-dec { fill: var(--d-accent); }
+.xd-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--d-muted);
+  font-size: 0.82rem;
+}
+.sw {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border-radius: 3px;
+  background: var(--d-muted);
+}
+.sw--recv { background: var(--d-info); }
+.sw--dec { background: var(--d-accent); }
+.sw[data-tone="ok"], .xd-stack span[data-tone="ok"] { background: var(--d-ok); }
+.sw[data-tone="info"], .xd-stack span[data-tone="info"] { background: var(--d-info); }
+.sw[data-tone="warn"], .xd-stack span[data-tone="warn"] { background: var(--d-warn); }
+.sw[data-tone="bad"], .xd-stack span[data-tone="bad"] { background: var(--d-bad); }
+.sw[data-tone="muted"], .xd-stack span[data-tone="muted"] { background: var(--d-muted); }
+.xd-stack {
+  display: flex;
+  gap: 3px;
+  height: 16px;
+  margin-bottom: 16px;
+  overflow: hidden;
+  border-radius: 999px;
+}
+.xd-stack span {
+  min-width: 6px;
+}
+.xd-status-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.xd-status-list li {
+  display: flex;
+  align-items: center;
+}
+.xd-status-list li span {
+  flex: 1;
+}
+.xd-status-list small {
+  width: 52px;
+  color: var(--d-muted);
+  text-align: right;
+}
+.xd-bars {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.xd-bars-row {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 0.9rem;
+}
+.xd-bars-row b {
+  font-variant-numeric: tabular-nums;
+}
+.xd-meter {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--d-surface-2);
+}
+.xd-meter span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--d-ok);
+  transition: width 0.4s ease;
+}
+.xd-meter[data-tone="warn"] span {
+  background: var(--d-warn);
+}
+
+/* Listes, badges, tableau */
+.xd-feed {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.xd-feed li {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--d-border);
+}
+.xd-feed li:last-child {
+  border-bottom: 0;
+}
+.xd-feed p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.xd-feed small {
+  color: var(--d-muted);
+}
+.xd-badge {
+  --tone: var(--d-muted);
+  display: inline-block;
+  flex: none;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tone) 18%, transparent);
+  color: var(--tone);
+  font-size: 0.74rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+.xd-badge[data-tone="ok"] { --tone: var(--d-ok); }
+.xd-badge[data-tone="info"] { --tone: var(--d-info); }
+.xd-badge[data-tone="warn"] { --tone: var(--d-warn); }
+.xd-badge[data-tone="bad"] { --tone: var(--d-bad); }
+.xd-link {
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--d-info);
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.xd-link:hover {
+  text-decoration: underline;
+}
+.xd-empty,
+.xd-muted {
+  margin: 0;
+  color: var(--d-muted);
+}
+.xd-empty {
+  padding: 18px 0;
+  text-align: center;
+}
+.xd-table-wrap {
+  overflow-x: auto;
+}
+.xd-table {
+  width: 100%;
+  min-width: 720px;
+  border-collapse: collapse;
+}
+.xd-table th,
+.xd-table td {
+  padding: 12px 10px;
+  border-bottom: 1px solid var(--d-border);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.xd-table thead th {
+  color: var(--d-muted);
+  font-size: 0.75rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.xd-table th:first-child {
+  text-align: left;
+}
+.xd-table tbody th {
+  font-weight: 700;
+}
+.xd-table .xd-col-bar {
+  width: 180px;
+  text-align: left;
+}
+.xd-table tbody tr:hover {
+  background: var(--d-surface-2);
+}
+
+/* Relecture */
+.xd-review-layout {
+  display: grid;
+  grid-template-columns: minmax(250px, 320px) minmax(0, 1fr) minmax(230px, 300px);
+  gap: 18px;
+  align-items: start;
+}
+.xd-queue,
+.xd-history {
+  position: sticky;
+  top: 0;
+  max-height: calc(100vh - 150px);
+  overflow-y: auto;
+}
+.xd-filters {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.xd-field {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--d-border);
+  border-radius: 12px;
+  background: var(--d-bg);
+  color: var(--d-text);
+  font: inherit;
+}
+textarea.xd-field {
+  resize: vertical;
+}
+.xd-queue-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.xd-queue-list button {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: var(--d-surface-2);
+  text-align: left;
+  cursor: pointer;
+}
+.xd-queue-list button strong {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  font-size: 0.92rem;
+}
+.xd-queue-list button small {
+  color: var(--d-muted);
+}
+.xd-queue-list button.is-current {
+  border-color: var(--d-accent);
+  background: color-mix(in srgb, var(--d-accent) 14%, var(--d-surface-2));
+}
+.xd-quote {
+  margin: 0 0 14px;
+  padding: 14px 16px;
+  border-left: 4px solid var(--d-accent);
+  border-radius: 4px 12px 12px 4px;
+  background: var(--d-surface-2);
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+.xd-audio {
+  margin-bottom: 14px;
+}
+.xd-audio audio {
   width: 100%;
 }
-.xo-exp-domains { margin-top: 24px; overflow-x: auto; }
-.xo-exp-table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
-.xo-exp-table th, .xo-exp-table td { padding: 8px 10px; text-align: right; border-bottom: 1px solid currentColor; }
-.xo-exp-table th[scope="row"], .xo-exp-table thead th:first-child { text-align: left; }
+.xd-label {
+  margin: 16px 0 6px;
+  color: var(--d-muted);
+  font-size: 0.8rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.xd-fontext {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--d-border);
+  border-radius: 12px;
+  background: var(--d-bg);
+  font-size: 1.1rem;
+}
+.xd-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 18px;
+}
+.xd-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 8px 18px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: filter 0.15s, transform 0.1s;
+}
+.xd-btn svg {
+  width: 18px;
+  height: 18px;
+}
+.xd-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.xd-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.xd-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.xd-btn kbd {
+  padding: 0 6px;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 0.18);
+  font-size: 0.72rem;
+}
+.xd-btn--ok { background: var(--d-ok); color: #06210f; }
+.xd-btn--bad { background: transparent; border-color: var(--d-bad); color: var(--d-bad); }
+.xd-btn--ghost { background: var(--d-surface-2); border-color: var(--d-border); }
+.xd-btn--primary { background: var(--d-primary); color: #fff; }
+.xo-dash[data-mode="light"] .xd-btn--ok { color: #fff; }
+.xd-review--empty {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 60px 20px;
+  text-align: center;
+}
+.xd-review--empty svg {
+  width: 44px;
+  height: 44px;
+  color: var(--d-ok);
+}
+.xd-review--empty h2 {
+  margin: 0;
+}
+.xd-history-note {
+  margin-top: 14px;
+  font-size: 0.82rem;
+}
+.xd-export p {
+  max-width: 62ch;
+}
+.xd-export-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin: 18px 0;
+  padding: 0;
+  list-style: none;
+}
+.xd-export-facts li {
+  min-width: 180px;
+  padding: 14px 18px;
+  border: 1px solid var(--d-border);
+  border-radius: 14px;
+  background: var(--d-surface-2);
+}
+.xd-export-facts strong {
+  display: block;
+  font-size: 1.8rem;
+}
+.xd-export-facts span {
+  color: var(--d-muted);
+  font-size: 0.85rem;
+}
+.xo-dash-alert {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--d-bad);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--d-bad) 12%, transparent);
+  color: var(--d-bad);
+  font-weight: 700;
+}
+.xd-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 30;
+  max-width: min(420px, calc(100vw - 40px));
+  margin: 0;
+  padding: 12px 18px;
+  border-radius: 14px;
+  background: var(--d-accent);
+  color: var(--d-accent-ink);
+  font-weight: 800;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.35);
+}
+.xo-dash-scrim {
+  display: none;
+}
+
+/* Tablette et mobile */
+@media (max-width: 1180px) {
+  .xd-review-layout {
+    grid-template-columns: minmax(230px, 300px) minmax(0, 1fr);
+  }
+  .xd-history {
+    position: static;
+    grid-column: 1 / -1;
+    max-height: none;
+  }
+}
+@media (max-width: 860px) {
+  .xo-dash {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .xo-dash-side {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 20;
+    width: min(290px, 84vw);
+    transform: translateX(-102%);
+    transition: transform 0.22s ease;
+  }
+  .xo-dash.is-nav-open .xo-dash-side {
+    transform: none;
+    box-shadow: 0 0 60px rgb(0 0 0 / 0.5);
+  }
+  .xo-dash.is-nav-open .xo-dash-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 15;
+    display: block;
+    background: rgb(5 6 20 / 0.55);
+  }
+  .xo-dash-burger {
+    display: grid;
+  }
+  .xo-dash-top {
+    padding: 12px 16px;
+  }
+  .xo-dash-heading p {
+    display: none;
+  }
+  .xo-dash-content {
+    padding: 16px 16px 32px;
+  }
+  .xo-dash-grid,
+  .xd-review-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .xd-queue {
+    position: static;
+    max-height: 320px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .xo-dash *,
+  .xo-dash *::before {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
 </style>

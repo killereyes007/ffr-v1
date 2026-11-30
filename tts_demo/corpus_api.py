@@ -199,3 +199,99 @@ async def bonus_refresh(request: Request):
     if not _is_admin(request):
         raise HTTPException(status_code=403, detail="Accès refusé.")
     return {"missions": await run_in_threadpool(bank_db.refresh_bonus_missions)}
+
+
+# ------------------------------------------------- statistiques du dashboard ---
+
+def _bucket_days(rows, days: int) -> list[dict]:
+    from collections import defaultdict
+    from datetime import datetime, timedelta, timezone
+
+    today = datetime.now(timezone.utc).date()
+    series = {(today - timedelta(days=i)).isoformat(): defaultdict(int) for i in range(days - 1, -1, -1)}
+    for created_at, label in rows:
+        if created_at is None:
+            continue
+        key = created_at.date().isoformat()
+        if key in series:
+            series[key][label] += 1
+    return [{"date": day, **dict(counts)} for day, counts in series.items()]
+
+
+def compute_dashboard_stats(dataset_dir) -> dict:
+    from collections import Counter
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import case, func, select
+
+    c = game_db.contributions_t
+    d = player_db.review_decisions_t
+    since = datetime.now(timezone.utc) - timedelta(days=14)
+    with game_db.engine().connect() as conn:
+        by_status = dict(conn.execute(select(c.c.review_status, func.count()).group_by(c.c.review_status)).all())
+        by_written = dict(conn.execute(
+            select(c.c.written_status, func.count()).where(c.c.review_status != "retire")
+            .group_by(c.c.written_status)).all())
+        contributors = conn.execute(
+            select(func.count(func.distinct(c.c.speaker_id))).where(c.c.review_status != "retire")).scalar_one()
+        seconds, validated_seconds = conn.execute(
+            select(
+                func.coalesce(func.sum(c.c.audio_seconds), 0.0),
+                func.coalesce(func.sum(case((c.c.review_status == "valide", c.c.audio_seconds), else_=0.0)), 0.0),
+            ).where(c.c.review_status != "retire")).one()
+        received = conn.execute(select(c.c.created_at).where(c.c.created_at >= since)).all()
+        decisions = conn.execute(
+            select(d.c.created_at, d.c.decision).where(d.c.created_at >= since)).all()
+        per_expert = dict(conn.execute(select(d.c.expert_name, func.count()).group_by(d.c.expert_name)).all())
+        recent = conn.execute(
+            select(d.c.expert_name, d.c.decision, d.c.reason, d.c.created_at, c.c.domain_id, c.c.french_text)
+            .join(c, c.c.id == d.c.contribution_id, isouter=True)
+            .order_by(d.c.created_at.desc()).limit(12)).mappings().all()
+    reasons: Counter = Counter()
+    events_file = dataset_dir / "analytics-events.jsonl"
+    if events_file.is_file():
+        import json as _json
+        try:
+            for line in events_file.read_text(encoding="utf-8").splitlines():
+                try:
+                    event = _json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("event_type") == "auto_rejected":
+                    reasons[(event.get("payload") or {}).get("reason") or "autre"] += 1
+        except OSError:
+            pass
+    total_active = sum(n for status, n in by_status.items() if status != "retire")
+    decided = by_status.get("valide", 0) + by_status.get("rejete_expert", 0)
+    return {
+        "totals": {
+            "contributions": total_active,
+            "to_review": sum(by_status.get(s, 0) for s in player_db.EXPERT_QUEUE_STATUSES),
+            "validated": by_status.get("valide", 0),
+            "rejected": by_status.get("rejete_expert", 0),
+            "withdrawn": by_status.get("retire", 0),
+            "contributors": contributors,
+            "audio_hours": round(float(seconds) / 3600, 2),
+            "validated_audio_hours": round(float(validated_seconds) / 3600, 2),
+            "validation_rate": round(by_status.get("valide", 0) / decided * 100) if decided else None,
+            "auto_rejected": sum(reasons.values()),
+        },
+        "by_status": by_status,
+        "by_written": {(k or "inconnu"): v for k, v in by_written.items()},
+        "received_daily": _bucket_days([(r[0], "recues") for r in received], 14),
+        "decisions_daily": _bucket_days(decisions, 14),
+        "per_expert": [{"name": k, "decisions": v} for k, v in sorted(per_expert.items(), key=lambda kv: -kv[1])],
+        "auto_reject_reasons": [{"reason": k, "count": v} for k, v in reasons.most_common()],
+        "recent_decisions": [
+            {"expert": r["expert_name"], "decision": r["decision"], "reason": r["reason"],
+             "domain_id": r["domain_id"], "french_text": r["french_text"],
+             "created_at": r["created_at"].isoformat() if r["created_at"] else None}
+            for r in recent
+        ],
+    }
+
+
+@router.get("/experts/api/stats")
+async def expert_stats(request: Request):
+    player_api._expert(request)
+    return await run_in_threadpool(compute_dashboard_stats, player_api._dir())

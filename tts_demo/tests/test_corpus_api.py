@@ -225,6 +225,26 @@ class CorpusApiTests(unittest.TestCase):
         self.client.post("/player/delete", headers=me)
         self.assertIsNone(bank_db.latest_placement("moi"))
 
+    def test_dashboard_stats_aggregate_status_decisions_and_hours(self):
+        self.player("a")
+        ok = self.add("a", fon_text="x", status="self-reviewed", seconds=1800.0)
+        self.add("a", fon_text="y", status="self-reviewed", seconds=1800.0)
+        bad = self.add("a", fon_text="z", status="self-reviewed", seconds=0.0)
+        self.client.post("/experts/api/decision", headers=EXPERT, json={"contribution_id": ok, "decision": "valider"})
+        self.client.post("/experts/api/decision", headers=EXPERT,
+                         json={"contribution_id": bad, "decision": "rejeter", "reason": "bruit"})
+        data = self.client.get("/experts/api/stats", headers=EXPERT).json()
+        t = data["totals"]
+        self.assertEqual((t["contributions"], t["to_review"], t["validated"], t["rejected"]), (3, 1, 1, 1))
+        self.assertEqual(t["validation_rate"], 50)
+        self.assertAlmostEqual(t["audio_hours"], 1.0)
+        self.assertAlmostEqual(t["validated_audio_hours"], 0.5)
+        self.assertEqual(len(data["decisions_daily"]), 14)
+        self.assertEqual(sum(d.get("valider", 0) + d.get("rejeter", 0) for d in data["decisions_daily"]), 2)
+        self.assertEqual(data["per_expert"][0], {"name": "Akpovi", "decisions": 2})
+        self.assertEqual(len(data["recent_decisions"]), 2)
+        self.assertEqual(self.client.get("/experts/api/stats").status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()
