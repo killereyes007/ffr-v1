@@ -25,6 +25,7 @@ import XoIcon from "./XoIcon.vue";
 import XoLogo from "./XoLogo.vue";
 import XoLeaf from "./XoLeaf.vue";
 import FonKeyboard from "./FonKeyboard.vue";
+import Transcribe from "./Transcribe.vue";
 import {
   deleteOnServer,
   fetchMyContributions,
@@ -225,6 +226,84 @@ const domains: Domain[] = [
       },
     ],
   },
+  {
+    id: "salutations",
+    label: "Salutations",
+    icon: "☺",
+    mode: "phrases",
+    items: [
+      { text: "bonjour", kind: "mot" },
+      { text: "merci", kind: "mot" },
+      { text: "Bonjour, comment allez-vous ce matin ?", kind: "phrase" },
+      { text: "Bienvenue chez nous, entre s'il te plaît.", kind: "phrase" },
+      { text: "Le matin, je salue mes voisins en traversant la cour. Nous demandons des nouvelles de la famille et du travail avant de nous quitter.", kind: "paragraphe" },
+    ],
+  },
+  {
+    id: "famille",
+    label: "Famille",
+    icon: "♥",
+    mode: "phrases",
+    items: [
+      { text: "la famille", kind: "mot" },
+      { text: "la grand-mère", kind: "mot" },
+      { text: "Ma mère prépare le repas du soir.", kind: "phrase" },
+      { text: "J'ai deux frères et trois sœurs.", kind: "phrase" },
+      { text: "Dans ma famille, plusieurs générations vivent dans la même cour. Les grands-parents surveillent les petits pendant que les parents travaillent.", kind: "paragraphe" },
+    ],
+  },
+  {
+    id: "nombres_argent",
+    label: "Nombres & argent",
+    icon: "¤",
+    mode: "phrases",
+    items: [
+      { text: "cent", kind: "mot" },
+      { text: "l'argent", kind: "mot" },
+      { text: "Combien coûtent ces deux poissons ?", kind: "phrase" },
+      { text: "Rends-moi la monnaie, s'il te plaît.", kind: "phrase" },
+      { text: "Au marché, la vendeuse annonce son prix et je propose un peu moins. Après quelques mots, nous trouvons un montant qui convient aux deux.", kind: "paragraphe" },
+    ],
+  },
+  {
+    id: "ceremonies_culture",
+    label: "Cérémonies & culture",
+    icon: "♪",
+    mode: "phrases",
+    items: [
+      { text: "le tambour", kind: "mot" },
+      { text: "la danse", kind: "mot" },
+      { text: "Les tambours jouent toute la nuit.", kind: "phrase" },
+      { text: "Le chef du village prend la parole.", kind: "phrase" },
+      { text: "Pour un mariage, les deux familles se rencontrent d'abord. Les anciens parlent, on échange des cadeaux, puis la fête peut commencer.", kind: "paragraphe" },
+    ],
+  },
+  {
+    id: "proverbes_contes",
+    label: "Proverbes & contes",
+    icon: "✎",
+    mode: "phrases",
+    items: [
+      { text: "le proverbe", kind: "mot" },
+      { text: "le conteur", kind: "mot" },
+      { text: "Petit à petit, l'oiseau fait son nid.", kind: "phrase" },
+      { text: "Le soir, le conteur rassemble les enfants.", kind: "phrase" },
+      { text: "Il était une fois un lièvre qui voulait traverser la rivière. Il demanda l'aide de la tortue, et grâce à sa ruse il arriva de l'autre côté.", kind: "paragraphe" },
+    ],
+  },
+  {
+    id: "transport_ville",
+    label: "Transport & ville",
+    icon: "➤",
+    mode: "phrases",
+    items: [
+      { text: "la route", kind: "mot" },
+      { text: "le taxi-moto", kind: "mot" },
+      { text: "Où se trouve la gare routière ?", kind: "phrase" },
+      { text: "Arrête-toi ici, s'il te plaît.", kind: "phrase" },
+      { text: "Chaque matin, je prends un taxi-moto pour aller au travail. Le chauffeur connaît tous les raccourcis et m'évite les embouteillages.", kind: "paragraphe" },
+    ],
+  },
 ];
 
 
@@ -254,6 +333,23 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === "Escape" && menuOpen.value) closeMenu();
 }
 const contributionMode = ref<"domain" | "free">("domain");
+// Le guide explique, avec un conseil concret, pourquoi le contrôle automatique a refusé l'enregistrement.
+const qualityTip = ref<string | null>(null);
+const QUALITY_TIPS: Record<string, string> = {
+  trop_court: "Prends ton temps : dis la phrase en entier, puis arrête.",
+  silence: "Je n'entends rien. Autorise le micro et parle près de lui.",
+  trop_de_silence: "Commence à parler dès que tu appuies sur le micro.",
+  trop_bas: "Ta voix est trop basse. Rapproche-toi du micro, à environ une main.",
+  sature: "Le son est coupé : tu parles trop fort ou trop près. Recule un peu.",
+  trop_de_bruit: "Il y a trop de bruit autour. Un endroit calme, et c'est parti !",
+  trop_long: "Cette phrase est longue : enregistre-la en deux parties.",
+  caracteres: "Utilise le clavier fon pour écrire : certains signes ne sont pas acceptés.",
+};
+const transcribing = ref(false); // mission « Écris ce que tu entends »
+function onTranscribed(points: number) {
+  awardPoints("libre", points);
+  game.value = loadGame();
+}
 const selectedDomainId = ref<string | null>(null);
 const selectedDomain = computed(
   () => domains.find((domain) => domain.id === selectedDomainId.value) ?? null,
@@ -632,7 +728,7 @@ const dailyMission = computed(
   () => orderedDomains.value.find((d) => (game.value.byDomain[d.id] ?? 0) < d.items.length) ?? orderedDomains.value[0] ?? null,
 );
 
-const domainIcons: Record<string, "heart" | "book" | "drum" | "leaf" | "cart" | "building" | "tools"> = {
+const domainIcons: Record<string, "heart" | "book" | "drum" | "leaf" | "cart" | "building" | "tools" | "chat" | "people" | "coin" | "scroll" | "bus"> = {
   sante: "heart",
   education: "book",
   religion_traditions: "drum",
@@ -640,14 +736,17 @@ const domainIcons: Record<string, "heart" | "book" | "drum" | "leaf" | "cart" | 
   commerce_marche: "cart",
   administration: "building",
   metiers_travail: "tools",
+  salutations: "chat",
+  famille: "people",
+  nombres_argent: "coin",
+  ceremonies_culture: "drum",
+  proverbes_contes: "scroll",
+  transport_ville: "bus",
 };
 
 // Domaines verrouillés au lancement. TODO données : pas encore de contenu pour ces domaines.
 const lockedDomains: { id: string; label: string; icon: "bus" | "book" | "drum" | "scroll"; level: number }[] = [
-  { id: "transport_ville", label: "Transport et ville", icon: "bus", level: 3 },
   { id: "ecole_numerique", label: "École et numérique", icon: "book", level: 3 },
-  { id: "ceremonies_culture", label: "Cérémonies et culture", icon: "drum", level: 3 },
-  { id: "proverbes_contes", label: "Proverbes et contes", icon: "scroll", level: 4 },
 ];
 
 function domainProgress(domain: Domain): number {
@@ -853,6 +952,7 @@ function setGameStatus(message: string, type: "info" | "error" | "success" = "in
 
 function clearContributionRecording() {
   contributionHumanAudio.value = null;
+  qualityTip.value = null;
   if (contributionAudioUrl.value) URL.revokeObjectURL(contributionAudioUrl.value);
   contributionAudioUrl.value = null;
 }
@@ -1260,6 +1360,7 @@ async function saveContribution() {
   if (!canSaveContribution.value) return;
   if (contributionMode.value === "domain" && (!selectedItem.value || !selectedDomain.value)) return;
   contributionSaving.value = true;
+  qualityTip.value = null;
   const domainId = contributionMode.value === "domain" ? selectedDomain.value?.id ?? "inconnu" : "libre";
   const contentMode = contributionMode.value === "domain" ? selectedDomain.value?.mode ?? "phrases" : "libre";
   const source = domainId;
@@ -1302,8 +1403,11 @@ async function saveContribution() {
         typeof data === "object" && data !== null && "detail" in data
           ? String(data.detail)
           : "La contribution n'a pas pu être enregistrée.";
-      const error = new Error(detail) as Error & { status?: number };
+      const error = new Error(detail) as Error & { status?: number; qualityCode?: string };
       error.status = response.status;
+      if (typeof data === "object" && data !== null && "quality_code" in data) {
+        error.qualityCode = String((data as { quality_code: unknown }).quality_code);
+      }
       throw error;
     }
     logEvent("save_success", { source, domain: domainId });
@@ -1332,7 +1436,13 @@ async function saveContribution() {
     const consentMissing = (error as { status?: number } | null)?.status === 403;
     // Accord absent ou ancien sur le serveur : il sera redemandé au prochain « Jouer ».
     if (consentMissing) forgetLocalConsent();
-    const message = consentMissing
+    const qualityRejected = (error as { status?: number } | null)?.status === 422;
+    qualityTip.value = qualityRejected
+      ? QUALITY_TIPS[(error as { qualityCode?: string }).qualityCode ?? ""] ?? null
+      : null;
+    const message = qualityRejected
+      ? `${error instanceof Error ? error.message : "Enregistrement refusé."} Réenregistre et réessaie.`
+      : consentMissing
       ? "Ton accord doit être confirmé à nouveau avant d'envoyer. Reviens à l'accueil et appuie sur « Jouer »."
       : reason === "network"
         ? "Ta contribution n'a pas pu être envoyée. Vérifie ta connexion internet et réessaie."
@@ -2097,7 +2207,12 @@ onBeforeUnmount(() => {
       </button>
 
       <template v-if="contributionMode === 'domain'">
-      <section v-if="!selectedDomain" class="xo-play">
+      <Transcribe
+        v-if="transcribing && !selectedDomain"
+        @close="transcribing = false"
+        @done="onTranscribed"
+      />
+      <section v-else-if="!selectedDomain" class="xo-play">
         <div class="xo-hud" aria-label="Ta progression">
           <div class="xo-hud-top">
             <span class="xo-level"><b>{{ playerLevel.n }}</b> {{ playerLevel.name }}</span>
@@ -2124,6 +2239,14 @@ onBeforeUnmount(() => {
           <span>
             <strong>Lancer une partie</strong>
             <small>{{ ROUND_SIZE }} cartes au hasard, tous domaines mélangés.</small>
+          </span>
+        </button>
+
+        <button v-if="!isAudioOnlyMode" class="xo-mix" type="button" @click="transcribing = true">
+          <span class="xo-mix-icon"><XoIcon name="pen" /></span>
+          <span>
+            <strong>Écris ce que tu entends</strong>
+            <small>Écoute un enregistrement et écris-le en fon. +{{ POINTS_WRITE }} points.</small>
           </span>
         </button>
 
@@ -2455,6 +2578,10 @@ onBeforeUnmount(() => {
       <p v-else class="status" :data-state="contributionStatusState" role="status" aria-live="polite">
         {{ contributionStatus }}
       </p>
+      <aside v-if="qualityTip" class="xo-guide-tip" role="note">
+        <XoIcon name="star" />
+        <p><b>Le guide :</b> {{ qualityTip }}</p>
+      </aside>
 
       <p class="small-note">
         La radio et ses personnages sont fictifs. Les phrases françaises sont

@@ -608,3 +608,18 @@ header .brand strong {
   font-size: 13px;
   font-weight: 700;
 }
+
+/* Conseil du guide quand le contrôle automatique refuse un enregistrement */
+.xo-guide-tip {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 2px solid #161A3D;
+  border-radius: 18px;
+  background: #F5B82E;
+  color: #161A3D;
+}
+.xo-guide-tip p { margin: 0; font-weight: 600; }
+.xo-guide-tip svg { flex: none; width: 22px; height: 22px; }

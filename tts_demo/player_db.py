@@ -38,6 +38,7 @@ from sqlalchemy import (
     update,
 )
 
+import bank_db  # noqa: F401 - déclare les tables avant create_all
 import game_db
 
 logger = logging.getLogger("xo.players")
@@ -277,6 +278,7 @@ def delete_player_rows(speaker_id: str, deleted_ids: list[str]) -> None:
             .where(consents_t.c.speaker_id == speaker_id, consents_t.c.withdrawn_at.is_(None))
             .values(withdrawn_at=_now())
         )
+        conn.execute(delete(bank_db.placement_results_t).where(bank_db.placement_results_t.c.speaker_id == speaker_id))
         conn.execute(delete(players_t).where(players_t.c.speaker_id == speaker_id))
         conn.execute(insert(data_deletions_t).values(
             speaker_id=speaker_id, contributions_deleted=len(all_ids), created_at=_now(),
@@ -399,7 +401,12 @@ def record_decision(
             fon_text_corrected=corrected if decision == "corriger" else None,
             previous_status=row["review_status"], new_status=new_status, created_at=now,
         ))
-        conn.execute(update(c).where(c.c.id == contribution_id).values(review_status=new_status))
+        values = {"review_status": new_status}
+        if new_status == STATUS_VALIDATED and (corrected or row["fon_text"]):
+            values["written_status"] = game_db.WRITTEN_EXPERT
+        if decision == "corriger":
+            values["fon_text"] = corrected  # l'original reste dans review_decisions
+        conn.execute(update(c).where(c.c.id == contribution_id).values(**values))
     return {
         "decision_id": decision_id,
         "contribution_id": contribution_id,

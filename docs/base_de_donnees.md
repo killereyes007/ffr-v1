@@ -16,8 +16,8 @@ La base `xo_game` doit exister (`CREATE DATABASE xo_game;`). Les tables et le co
 
 | Table | Rôle |
 | --- | --- |
-| `domains` | 7 domaines (id, libellé, mode histoire/phrases, histoire d'introduction) |
-| `items` | mots, phrases et paragraphes **en français** à dire / traduire (441 éléments : 40 mots, 20 phrases, 3 paragraphes par domaine, plus les éléments d'origine) |
+| `domains` | 13 domaines (les 7 d'origine + 6 du cahier : Salutations, Famille, Nombres & argent, Cérémonies & culture, Proverbes & contes, Transport & ville) (id, libellé, mode histoire/phrases, histoire d'introduction) |
+| `items` | mots, phrases et paragraphes **en français** à dire / traduire (759 éléments ; les 6 nouveaux domaines ont chacun 30 mots, 20 phrases de 3 à 12 mots et 3 courts paragraphes, dans `content_cahier.py`, à faire relire) |
 | `contributions` | copie des métadonnées de chaque contribution (le son reste en fichiers) ; liée à l'élément joué |
 
 Les identifiants d'éléments sont stables (même texte = même id), donc ajouter du contenu ne casse rien.
@@ -79,3 +79,64 @@ L'expert envoie `X-Expert-Token`. Les jetons sont dans la variable `EXPERT_TOKEN
 | `POST /experts/api/decision` | `valider`, `corriger` (texte corrigé obligatoire) ou `rejeter` (raison obligatoire). Statut : `valide` ou `rejete_expert`. Le statut et la correction sont aussi reportés dans `metadata.json` |
 
 **Pour l'export (rôle B) :** ne lire que `review_status = 'valide'`, et prendre le texte corrigé dans `review_decisions.fon_text_corrected` (ou `fon_text_corrected` dans `metadata.json`) s'il existe. Une contribution `retire` ne doit jamais sortir.
+
+## Rôle B : contrôle automatique, écrit facultatif, export
+
+Code : `tts_demo/quality_check.py` (contrôle), `tts_demo/corpus_api.py` (routes), `tts_demo/export_corpus.py` (export).
+
+### Contrôle automatique (`POST /training-phrases`)
+
+L'audio et le texte sont contrôlés avant tout enregistrement. En cas de refus, le serveur répond **422** avec `detail` (message clair pour le joueur) et `quality_code` ; rien n'est gardé sauf un évènement anonyme `auto_rejected` (motif seulement, sans audio).
+
+| `quality_code` | Cause |
+| --- | --- |
+| `trop_court` / `trop_long` | durée hors de 0,6 s à 30 s |
+| `silence` / `trop_de_silence` | rien d'audible, ou plus de 85 % de silence |
+| `trop_bas` | voix trop faible |
+| `sature` | plus de 1 % d'échantillons écrêtés |
+| `trop_de_bruit` | rapport voix / bruit de fond inférieur à 6 dB |
+| `caracteres`, `texte_vide`, `texte_long`, `sans_lettre` | texte : lettres latines et ɖ ɛ ɔ ɣ ɓ ƒ ŋ, tons combinants, ponctuation courante, 500 caractères maximum ; normalisé en NFC |
+
+**Les seuils sont des valeurs de départ, non calibrées sur de vraies voix** : ils sont en tête de `quality_check.py`, à régler après quelques enregistrements réels. L'IA trie, elle ne valide jamais.
+
+### Trace de chaque donnée
+
+Nouvelles colonnes de `contributions` (ajoutées automatiquement à une base existante) : `mission_id`, `difficulty`, `consent_version`, `written_status`, `written_by`, `audio_seconds`, `quality` (mesures du contrôle, JSON).
+
+### Écrit facultatif
+
+Statuts d'écrit : `sans_texte`, `ecrit_auteur`, `ecrit_autre_joueur`, `valide_expert` (ce dernier est posé quand un expert valide une contribution qui a un texte).
+
+| Route (joueur : `X-Speaker-Id` + `X-Speaker-Key`, accord à jour) | Effet |
+| --- | --- |
+| `GET /game/transcribe/next?exclude=` | un enregistrement d'un autre joueur, sans texte (jamais un retiré ni un rejeté) |
+| `GET /game/transcribe/audio/{id}` | son de cet enregistrement |
+| `POST /game/transcribe` | `contribution_id`, `fon_text` : passe le statut d'écrit à `ecrit_autre_joueur` et la contribution à `a_valider` (un expert relit) |
+
+Côté interface : carte « Écris ce que tu entends » sur l'écran des domaines, masquée en mode « Voix seule ».
+
+### Tableau admin et export
+
+| Route | Effet |
+| --- | --- |
+| `GET /admin/api/domains` (`X-Admin-Token` ou jeton d'expert) | par domaine : phrases, contributions, validées, heures d'audio ; `behind` = moins de la moitié de la moyenne (mission bonus) |
+| `GET /experts/api/export` (jeton d'expert) | corpus validé seulement, texte corrigé par l'expert ; une contribution retirée n'en fait jamais partie |
+| `python export_corpus.py [dossier]` | écrit `corpus-valide/corpus.jsonl` et copie les audios validés |
+
+Côté interface : tableau « Domaines » dans l'espace experts (`#/experts`), et un conseil du guide (« Ta voix est trop basse… ») affiché sous l'enregistrement quand le contrôle refuse.
+
+La « zone d'attente » reste la table `contributions` et le dossier `phrase-pairs/` ; la séparation avec le corpus validé est faite à l'export (seul le statut `valide` sort), pas par un second stockage.
+
+### Tables d'extension (`tts_demo/bank_db.py`)
+
+| Table | Rôle |
+| --- | --- |
+| `images` | banque d'images : fichier, description française, auteur, licence et preuve, `license_verified`, `recognizable_face`, statut (`a_verifier`, `valide`, `retire`). Une image n'est jouable que si licence vérifiée **et** sans visage reconnaissable |
+| `placement_steps` | les 5 étapes du test (Écoute, Voix, Lecture, Écrit, Tons), créées au démarrage |
+| `placement_prompts` | phrases et audios du test, **vides** : à fournir par des locuteurs, inactifs tant que non validés |
+| `placement_results` | résultat par joueur : étapes réussies, mode conseillé (`voix_ecrit` / `voix_seule`), date de reprise (7 jours). Effacé avec les données du joueur |
+| `bonus_missions` | missions bonus ouvertes pour les domaines en retard (7 jours) |
+| `contributions.image_id` | colonne prête pour la mission « Décris l'image » |
+
+Routes : `GET /game/placement/steps`, `GET|POST /game/placement/result` (joueur ; 409 avant la date de reprise), `GET /game/images`, `GET /game/bonus-missions`, et en admin (`X-Admin-Token`) `POST /admin/api/images`, `POST /admin/api/images/{id}/review`, `POST /admin/api/bonus-missions/refresh`.
+Règle du test : étapes Lecture, Écrit et Tons réussies -> « Voix + écrit », sinon « Voix seule ». Aucune image ni phrase du test n'est fournie : la structure est prête, le contenu reste à apporter.

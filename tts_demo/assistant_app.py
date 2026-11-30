@@ -19,11 +19,14 @@ import gradio as gr
 import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+import bank_db
+import corpus_api
 import game_db
+import quality_check
 import player_api
 import player_db
 from app import MODEL_ID, synthesize
@@ -63,6 +66,7 @@ ALLOWED_ANALYTICS_EVENTS = {
     "mode_switch",
     "mission_start",
     "mission_complete",
+    "auto_rejected",
     "recording_start",
     "recording_complete",
     "self_review_checked",
@@ -194,6 +198,7 @@ def persist_training_phrase(
     contribution_mode="audio_text",
     difficulty=None,
     consent_version=None,
+    audio_quality=None,
 ):
     phrase_dir = DATASET_DIR / "phrase-pairs"
     phrase_dir.mkdir(parents=True, exist_ok=True)
@@ -226,6 +231,10 @@ def persist_training_phrase(
         "french_text": french_text,
         "fon_text": fon_text or None,
         "fon_text_source": "none_audio_only" if not fon_text.strip() else "text_translated",
+        "written_status": (
+            game_db.WRITTEN_AUTHOR if fon_text.strip() else game_db.WRITTEN_NONE
+        ),
+        "audio_quality": audio_quality,
         "contribution_mode": contribution_mode,
         "synthesized_audio_file": (
             "fon_synthesized.wav" if synthesized_audio else None
@@ -268,6 +277,12 @@ def persist_training_phrase(
         speaker_label,
         metadata["review_status"],
         bool(human_audio),
+        mission_id=mission_id,
+        difficulty=difficulty,
+        consent_version=consent_version,
+        written_status=metadata["written_status"],
+        audio_seconds=metadata["human_audio_duration_seconds"],
+        quality=audio_quality,
     )
 
     encoded_synthesis = (
@@ -1026,11 +1041,13 @@ web_app = FastAPI()
 try:
     game_db.init_db(DATASET_DIR)
     player_api.configure(DATASET_DIR)
+    bank_db.init_schema()
 except Exception:  # noqa: BLE001 - le jeu doit démarrer même sans base
     LOGGER.exception("Base de données du jeu indisponible")
 
 # Consentement, profil, retrait, effacement et espace experts (rôle A).
 web_app.include_router(player_api.router)
+web_app.include_router(corpus_api.router)
 
 
 async def require_active_consent(speaker_id):
@@ -1278,6 +1295,14 @@ async def save_training_example_request(request: Request):
     return {"sample_id": sample_id, "assistant_audio": assistant_audio}
 
 
+def record_auto_rejection(speaker_id, code: str) -> None:
+    """Garde seulement une trace du motif (sans audio) pour le tableau de bord."""
+    try:
+        append_analytics_event("auto_rejected", speaker_id, {"reason": code})
+    except Exception:  # noqa: BLE001
+        LOGGER.exception("Trace du rejet automatique impossible")
+
+
 def sanitize_speaker_field(value, max_length=200):
     if not isinstance(value, str):
         return None
@@ -1419,6 +1444,17 @@ async def save_training_phrase_request(request: Request):
     speaker_id = sanitize_speaker_field(payload.get("speaker_id"))
     speaker_label = sanitize_speaker_field(payload.get("speaker_label"))
     consent = await require_active_consent(speaker_id)
+    # Contrôle automatique : il trie, il ne valide jamais.
+    try:
+        audio_quality = await run_in_threadpool(quality_check.check_audio, human_audio)
+        if fon_text.strip():
+            fon_text = quality_check.check_text(fon_text, "texte en fon")
+    except quality_check.QualityError as error:
+        await run_in_threadpool(record_auto_rejection, speaker_id, error.code)
+        return JSONResponse(
+            status_code=422,
+            content={"detail": error.message, "quality_code": error.code},
+        )
     try:
         sample_id, audio = await run_in_threadpool(
             persist_training_phrase,
@@ -1437,6 +1473,7 @@ async def save_training_phrase_request(request: Request):
             contribution_mode,
             difficulty,
             consent["consent_version"],
+            audio_quality,
         )
     except Exception as error:
         LOGGER.exception("Could not save a consented Fon phrase pair")

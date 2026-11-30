@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Icônes SVG au trait (pas d'emoji, pas de caractères Unicode décoratifs).
-defineProps<{ name: "home" | "mic" | "chat" | "menu" | "close" | "help" | "download" | "back" | "user" | "star" | "check" | "heart" | "book" | "leaf" | "cart" | "building" | "tools" | "drum" | "bus" | "scroll" | "lock" | "flame" | "play" | "pen" | "redo" | "image" | "ear" | "tick" | "list" | "sun" | "moon" | "auto" }>();
+defineProps<{ name: "home" | "mic" | "chat" | "menu" | "close" | "help" | "download" | "back" | "user" | "star" | "check" | "heart" | "book" | "leaf" | "cart" | "building" | "tools" | "drum" | "bus" | "scroll" | "lock" | "flame" | "play" | "pen" | "redo" | "image" | "ear" | "tick" | "list" | "sun" | "moon" | "auto" | "people" | "coin" }>();
 
 const paths: Record<string, string> = {
   home: "M3 11l9-8 9 8M5 10v10h5v-6h4v6h5V10",
@@ -35,6 +35,8 @@ const paths: Record<string, string> = {
   sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4",
   moon: "M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z",
   auto: "M12 3a9 9 0 1 0 0 18zM12 3a9 9 0 0 1 0 18",
+  people: "M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 20c0-3.5 2.7-6 6-6s6 2.5 6 6M17 11a2.5 2.5 0 1 0 0-5M17 14c2.5.3 4 2.4 4 5",
+  coin: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM14.5 9.5c-.4-1-1.3-1.5-2.5-1.5-1.5 0-2.5.8-2.5 2s1 1.7 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1.2 0-2.1-.5-2.5-1.5M12 6.5V8M12 16v1.5",
 };
 </script>
 

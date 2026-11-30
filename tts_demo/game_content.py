@@ -526,6 +526,13 @@ Dans l'atelier de couture, l'apprentie observe sa maîtresse. Elle apprend à pr
 }
 
 
+# Domaines du cahier des charges (voir content_cahier.py)
+from content_cahier import EXTRA_CONTENT, EXTRA_DOMAINS  # noqa: E402
+
+DOMAINS.extend(EXTRA_DOMAINS)
+CONTENT.update(EXTRA_CONTENT)
+
+
 def iter_items():
     """Produit (domain_id, kind, texte, position) pour tout le contenu."""
     for domain_id, kinds in CONTENT.items():

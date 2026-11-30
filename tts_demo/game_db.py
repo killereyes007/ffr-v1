@@ -9,6 +9,7 @@ Le schéma est créé au démarrage et le contenu (game_content.py) est inséré
 façon idempotente : relancer ne duplique rien.
 """
 
+import json
 import logging
 import os
 import random
@@ -19,6 +20,7 @@ from pathlib import Path
 from sqlalchemy import (
     Boolean,
     Column,
+    Float,
     DateTime,
     ForeignKey,
     Index,
@@ -32,6 +34,7 @@ from sqlalchemy import (
     insert,
     select,
     text,
+    update,
 )
 
 from game_content import CONTENT, DOMAINS, iter_items
@@ -80,6 +83,15 @@ contributions_t = Table(
     Column("review_status", String(20), nullable=False, default="unreviewed"),
     Column("has_human_audio", Boolean, nullable=False, default=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    # Trace de chaque donnée (rôle B) : ajoutées après coup, voir _ensure_columns
+    Column("mission_id", String(80)),
+    Column("difficulty", String(12)),
+    Column("consent_version", String(40)),
+    Column("written_status", String(20)),   # sans_texte | ecrit_auteur | ecrit_autre_joueur | valide_expert
+    Column("written_by", String(80)),       # joueur qui a écrit (si autre que l'auteur)
+    Column("audio_seconds", Float),
+    Column("quality", Text),                # mesures du contrôle automatique (JSON)
+    Column("image_id", String(36)),         # mission « Décris l'image » (table images)
     Index("ix_contrib_speaker", "speaker_id"),
     Index("ix_contrib_item", "item_id"),
 )
@@ -105,8 +117,24 @@ def init_db(default_dir: Path) -> None:
     url = _database_url(default_dir)
     _engine = create_engine(url, pool_pre_ping=True, future=True)
     metadata.create_all(_engine)
+    _ensure_columns()
     inserted = seed_content()
     logger.info("Base de données prête (%s), %s éléments ajoutés", _engine.dialect.name, inserted)
+
+
+def _ensure_columns() -> None:
+    """Ajoute les colonnes récentes à une base créée avant elles (sans migration lourde)."""
+    from sqlalchemy import inspect
+
+    inspector = inspect(_engine)
+    existing = {c["name"] for c in inspector.get_columns("contributions")}
+    with _engine.begin() as conn:
+        for col in contributions_t.columns:
+            if col.name in existing:
+                continue
+            ddl = col.type.compile(dialect=_engine.dialect)
+            quoted = _engine.dialect.identifier_preparer.quote(col.name)
+            conn.execute(text(f"ALTER TABLE contributions ADD COLUMN {quoted} {ddl}"))
 
 
 def engine():
@@ -266,6 +294,12 @@ def record_contribution(
     speaker_label,
     review_status,
     has_human_audio,
+    mission_id=None,
+    difficulty=None,
+    consent_version=None,
+    written_status=None,
+    audio_seconds=None,
+    quality=None,
 ) -> None:
     """Copie des métadonnées dans la base ; ne doit jamais bloquer l'envoi."""
     try:
@@ -281,6 +315,9 @@ def record_contribution(
                 speaker_label=speaker_label, french_text=french_text, fon_text=fon_text or None,
                 contribution_mode=contribution_mode, review_status=review_status,
                 has_human_audio=bool(has_human_audio), created_at=datetime.now(timezone.utc),
+                mission_id=mission_id, difficulty=difficulty, consent_version=consent_version,
+                written_status=written_status, audio_seconds=audio_seconds,
+                quality=json.dumps(quality) if quality else None,
             ))
     except Exception:  # noqa: BLE001 - la copie en base est secondaire
         logger.exception("Copie de la contribution en base impossible")
@@ -297,3 +334,124 @@ def stats() -> dict:
         }
         conn.execute(text("SELECT 1"))
     return {"items": n_items, "contributions": n_contrib, "items_per_domain": per_domain}
+
+
+# ------------------------------------------------- écrit facultatif (rôle B) ---
+
+WRITTEN_NONE = "sans_texte"
+WRITTEN_AUTHOR = "ecrit_auteur"
+WRITTEN_OTHER = "ecrit_autre_joueur"
+WRITTEN_EXPERT = "valide_expert"
+
+# Statuts qui ne doivent jamais être proposés à la transcription
+_NOT_TRANSCRIBABLE = ("retire", "rejete_auto", "rejete_expert")
+
+
+def transcription_queue(speaker_id: str, limit: int = 1, exclude: list[str] | None = None) -> list[dict]:
+    """Enregistrements « À transcrire » : audio sans texte, d'un autre joueur."""
+    c = contributions_t
+    q = (
+        select(c.c.id, c.c.french_text, c.c.domain_id, c.c.audio_seconds)
+        .where(
+            c.c.written_status == WRITTEN_NONE,
+            c.c.has_human_audio.is_(True),
+            c.c.review_status.not_in(_NOT_TRANSCRIBABLE),
+            (c.c.speaker_id != speaker_id) | c.c.speaker_id.is_(None),
+        )
+        .order_by(c.c.created_at)
+        .limit(max(1, min(20, limit)))
+    )
+    if exclude:
+        q = q.where(c.c.id.not_in(exclude))
+    with engine().connect() as conn:
+        return [dict(r) for r in conn.execute(q).mappings()]
+
+
+def transcription_target(contribution_id: str, speaker_id: str) -> dict | None:
+    c = contributions_t
+    with engine().connect() as conn:
+        row = conn.execute(
+            select(c).where(
+                c.c.id == contribution_id,
+                c.c.written_status == WRITTEN_NONE,
+                c.c.review_status.not_in(_NOT_TRANSCRIBABLE),
+            )
+        ).mappings().first()
+    if row is None or row["speaker_id"] == speaker_id:
+        return None
+    return dict(row)
+
+
+def record_transcription(contribution_id: str, fon_text: str, writer_id: str) -> bool:
+    """Ajoute l'écrit d'un autre joueur. Il repart en relecture : un expert doit le valider."""
+    c = contributions_t
+    with engine().begin() as conn:
+        result = conn.execute(
+            update(c)
+            .where(c.c.id == contribution_id, c.c.written_status == WRITTEN_NONE)
+            .values(
+                fon_text=fon_text, written_status=WRITTEN_OTHER, written_by=writer_id,
+                review_status="a_valider",
+            )
+        )
+    return result.rowcount == 1
+
+
+def set_written_status(contribution_id: str, status: str) -> None:
+    with engine().begin() as conn:
+        conn.execute(
+            update(contributions_t).where(contributions_t.c.id == contribution_id)
+            .values(written_status=status)
+        )
+
+
+# --------------------------------------------- tableau admin et export (B) ---
+
+def domain_report() -> list[dict]:
+    """Heures d'audio et phrases par domaine, pour repérer les domaines en retard."""
+    c = contributions_t
+    with engine().connect() as conn:
+        items = {
+            d: n for d, n in conn.execute(
+                select(items_t.c.domain_id, func.count()).where(items_t.c.active.is_(True))
+                .group_by(items_t.c.domain_id)
+            )
+        }
+        done = {}
+        for domain_id, status, n, seconds in conn.execute(
+            select(c.c.domain_id, c.c.review_status, func.count(), func.coalesce(func.sum(c.c.audio_seconds), 0.0))
+            .where(c.c.review_status != "retire")
+            .group_by(c.c.domain_id, c.c.review_status)
+        ):
+            entry = done.setdefault(domain_id, {"contributions": 0, "validated": 0, "seconds": 0.0, "validated_seconds": 0.0})
+            entry["contributions"] += n
+            entry["seconds"] += float(seconds or 0)
+            if status == "valide":
+                entry["validated"] += n
+                entry["validated_seconds"] += float(seconds or 0)
+        domains = conn.execute(select(domains_t.c.id, domains_t.c.label).order_by(domains_t.c.position)).all()
+    report = []
+    for domain_id, label in domains:
+        d = done.get(domain_id, {"contributions": 0, "validated": 0, "seconds": 0.0, "validated_seconds": 0.0})
+        report.append({
+            "domain_id": domain_id, "label": label, "phrases_available": items.get(domain_id, 0),
+            "contributions": d["contributions"], "validated": d["validated"],
+            "audio_hours": round(d["seconds"] / 3600, 3),
+            "validated_audio_hours": round(d["validated_seconds"] / 3600, 3),
+        })
+    if report:
+        average = sum(r["contributions"] for r in report) / len(report)
+        for r in report:
+            r["behind"] = r["contributions"] < average * 0.5  # missions bonus à proposer
+    return report
+
+
+def validated_rows() -> list[dict]:
+    """Seules contributions exportables : validées, jamais retirées."""
+    c = contributions_t
+    with engine().connect() as conn:
+        rows = conn.execute(
+            select(c).where(c.c.review_status == "valide", c.c.has_human_audio.is_(True))
+            .order_by(c.c.created_at)
+        ).mappings().all()
+    return [dict(r) for r in rows]

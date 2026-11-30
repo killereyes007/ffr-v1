@@ -14,6 +14,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 import assistant_app
+from tests.audio_samples import voice, wav as to_wav
 
 
 class AssistantAppTests(unittest.TestCase):
@@ -26,6 +27,18 @@ class AssistantAppTests(unittest.TestCase):
             wav_file.setframerate(16_000)
             wav_file.writeframes(np.array([0, 1000, -1000], dtype="<i2").tobytes())
         return output.getvalue()
+
+    @staticmethod
+    def make_voice_wav():
+        """Enregistrement qui passe le contrôle automatique."""
+        return to_wav(voice())
+
+    @staticmethod
+    def consent_patch():
+        return patch(
+            "assistant_app.player_db.active_consent",
+            return_value={"consent_version": "2026-11-29"},
+        )
 
     def test_voice_turn_transcribes_then_generates_and_synthesizes_reply(self):
         events = []
@@ -92,6 +105,7 @@ class AssistantAppTests(unittest.TestCase):
         turn = SimpleNamespace(
             history=[{"role": "user", "content": "Bonjour"}],
             fon_answer="Nouveau texte en fon.",
+            french_answer="Nouveau texte en français.",
         )
         audio = (16_000, np.zeros(3, dtype=np.float32))
         assistant_app.VOICE_HISTORIES.clear()
@@ -254,6 +268,8 @@ class AssistantAppTests(unittest.TestCase):
                 "/training-phrases",
                 json={
                     "consent": True,
+                        "self_reviewed": True,
+                        "speaker_id": "joueur-test",
                     "source": "game",
                     "mission_id": "radio-ouverture",
                     "mission_title": "Un premier message",
@@ -266,21 +282,24 @@ class AssistantAppTests(unittest.TestCase):
         self.assertIn("enregistrement vocal est requis", response.json()["detail"])
 
     def test_game_contribution_saves_consented_audio_without_synthesizing(self):
-        human_audio = self.make_wav()
+        human_audio = self.make_voice_wav()
         with tempfile.TemporaryDirectory() as dataset_directory, patch(
             "assistant_app.DATASET_DIR",
             Path(dataset_directory),
-        ), patch("assistant_app.synthesize") as synthesize:
+        ), patch("assistant_app.synthesize") as synthesize, self.consent_patch():
             with TestClient(assistant_app.web_app) as client:
                 response = client.post(
                     "/training-phrases",
                     json={
                         "consent": True,
+                        "self_reviewed": True,
+                        "speaker_id": "joueur-test",
                         "source": "game",
                         "mission_id": "radio-ouverture",
                         "mission_title": "Un premier message",
                         "french_text": "Bonjour à toutes et à tous, la radio est de retour.",
-                        "fon_text": "Phrase proposée en fon.",
+                        "fon_text": "",
+                        "contribution_mode": "audio_only",
                         "human_audio": base64.b64encode(human_audio).decode("ascii"),
                     },
                 )
@@ -301,7 +320,7 @@ class AssistantAppTests(unittest.TestCase):
             self.assertFalse((sample_directory / "fon_synthesized.wav").exists())
 
         self.assertEqual(metadata["contribution_source"], "game")
-        self.assertEqual(metadata["review_status"], "unreviewed")
+        self.assertEqual(metadata["review_status"], "self-reviewed")
         self.assertEqual(metadata["mission_id"], "radio-ouverture")
         self.assertEqual(metadata["mission_title"], "Un premier message")
         self.assertIsNone(metadata["synthesized_audio_file"])
@@ -309,19 +328,21 @@ class AssistantAppTests(unittest.TestCase):
         synthesize.assert_not_called()
 
     def test_training_phrase_saves_human_audio_and_text_pair(self):
-        human_audio = self.make_wav()
+        human_audio = self.make_voice_wav()
         synthesized_audio = assistant_app.encode_audio_wav(
             (16_000, np.array([0.0, 0.5, -0.5], dtype=np.float32))
         )
         with tempfile.TemporaryDirectory() as dataset_directory, patch(
             "assistant_app.DATASET_DIR",
             Path(dataset_directory),
-        ), patch("assistant_app.synthesize") as synthesize:
+        ), patch("assistant_app.synthesize") as synthesize, self.consent_patch():
             with TestClient(assistant_app.web_app) as client:
                 response = client.post(
                     "/training-phrases",
                     json={
                         "consent": True,
+                        "self_reviewed": True,
+                        "speaker_id": "joueur-test",
                         "french_text": "Bonjour, comment vas-tu ?",
                         "fon_text": "Traduction en fon.",
                         "human_audio": base64.b64encode(human_audio).decode("ascii"),
@@ -348,8 +369,8 @@ class AssistantAppTests(unittest.TestCase):
 
         self.assertEqual(metadata["french_text"], "Bonjour, comment vas-tu ?")
         self.assertEqual(metadata["fon_text"], "Traduction en fon.")
-        self.assertEqual(metadata["contribution_source"], "training")
-        self.assertEqual(metadata["review_status"], "unreviewed")
+        self.assertEqual(metadata["contribution_source"], "libre")
+        self.assertEqual(metadata["review_status"], "self-reviewed")
         self.assertEqual(metadata["human_audio_role"], "human_tts_training_target")
         self.assertEqual(
             metadata["synthesized_audio_role"],
@@ -357,37 +378,63 @@ class AssistantAppTests(unittest.TestCase):
         )
         synthesize.assert_not_called()
 
+    def post_phrase(self, dataset_directory, **overrides):
+        body = {
+            "consent": True,
+            "self_reviewed": True,
+            "speaker_id": "joueur-test",
+            "french_text": "Bonjour",
+            "fon_text": "Fon.",
+            "human_audio": base64.b64encode(self.make_voice_wav()).decode("ascii"),
+        }
+        body.update(overrides)
+        with patch("assistant_app.DATASET_DIR", Path(dataset_directory)),                 patch("assistant_app.synthesize") as synthesize, self.consent_patch():
+            with TestClient(assistant_app.web_app) as client:
+                response = client.post("/training-phrases", json=body)
+        return response, synthesize
+
     def test_training_phrase_generates_synthesized_audio_when_not_previewed(self):
         generated_audio = (16_000, np.array([0.0, 0.5], dtype=np.float32))
         with tempfile.TemporaryDirectory() as dataset_directory, patch(
-            "assistant_app.DATASET_DIR",
-            Path(dataset_directory),
-        ), patch(
-            "assistant_app.synthesize",
-            return_value=generated_audio,
-        ) as synthesize:
+            "assistant_app.synthesize", return_value=generated_audio
+        ) as synthesize, patch("assistant_app.DATASET_DIR", Path(dataset_directory)),                 self.consent_patch():
             with TestClient(assistant_app.web_app) as client:
-                response = client.post(
-                    "/training-phrases",
-                    json={
-                        "consent": True,
-                        "french_text": "Bonjour",
-                        "fon_text": "Fon.",
-                    },
-                )
-
+                response = client.post("/training-phrases", json={
+                    "consent": True, "self_reviewed": True, "speaker_id": "joueur-test",
+                    "french_text": "Bonjour", "fon_text": "Fon.",
+                    "human_audio": base64.b64encode(self.make_voice_wav()).decode("ascii"),
+                })
             self.assertEqual(response.status_code, 200, response.text)
-            sample_id = response.json()["sample_id"]
-            sample_directory = (
-                Path(dataset_directory) / "phrase-pairs" / sample_id
-            )
-            metadata = json.loads(
-                (sample_directory / "metadata.json").read_text(encoding="utf-8")
-            )
-            self.assertIsNone(metadata["human_audio_file"])
+            sample_directory = Path(dataset_directory) / "phrase-pairs" / response.json()["sample_id"]
             self.assertTrue((sample_directory / "fon_synthesized.wav").is_file())
-
         synthesize.assert_called_once_with("Fon.")
+
+    def test_automatic_check_rejects_poor_audio_with_a_clear_message(self):
+        quiet = to_wav(voice(amplitude=0.05, noise=0.0005))
+        with tempfile.TemporaryDirectory() as dataset_directory:
+            response, _ = self.post_phrase(
+                dataset_directory, human_audio=base64.b64encode(quiet).decode("ascii"))
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json()["quality_code"], "trop_bas")
+            self.assertIn("trop basse", response.json()["detail"])
+            self.assertFalse((Path(dataset_directory) / "phrase-pairs").exists())
+
+    def test_automatic_check_rejects_forbidden_characters_in_text(self):
+        with tempfile.TemporaryDirectory() as dataset_directory:
+            response, _ = self.post_phrase(dataset_directory, fon_text="<b>salut</b>")
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json()["quality_code"], "caracteres")
+
+    def test_audio_only_contribution_is_marked_without_text_and_keeps_traces(self):
+        with tempfile.TemporaryDirectory() as dataset_directory:
+            response, _ = self.post_phrase(
+                dataset_directory, contribution_mode="audio_only", fon_text="")
+            self.assertEqual(response.status_code, 200, response.text)
+            meta_file = Path(dataset_directory) / "phrase-pairs" / response.json()["sample_id"] / "metadata.json"
+            metadata = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(metadata["written_status"], "sans_texte")
+            self.assertEqual(metadata["consent_version"], "2026-11-29")
+            self.assertGreater(metadata["audio_quality"]["duration"], 1.0)
 
     def test_training_synthesis_returns_encoded_wav(self):
         generated_audio = (16_000, np.array([0.0, 0.5], dtype=np.float32))

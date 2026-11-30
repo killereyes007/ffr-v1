@@ -152,3 +152,37 @@ export async function deleteOnServer(): Promise<number> {
 export function hasServerAccount(): boolean {
   return Boolean(read(SPEAKER_KEY) && peekSpeakerId());
 }
+
+// ------------------------------------------- Écris ce que tu entends (B) ---
+
+export interface TranscribeItem {
+  id: string;
+  domain_id: string | null;
+  audio_seconds: number | null;
+  french_text: string | null;
+}
+
+/** Un enregistrement d'un autre joueur, sans texte, à écrire. null : plus rien à transcrire. */
+export async function fetchTranscribeItem(exclude: string[]): Promise<TranscribeItem | null> {
+  const query = exclude.length ? `?exclude=${encodeURIComponent(exclude.join(","))}` : "";
+  const data = await call<{ item: TranscribeItem | null }>(`/game/transcribe/next${query}`, {
+    method: "GET",
+    headers: playerHeaders(),
+  });
+  return data.item;
+}
+
+/** L'audio demande les en-têtes du joueur : on le récupère en blob. */
+export async function fetchTranscribeAudio(id: string): Promise<string> {
+  const response = await fetch(`/game/transcribe/audio/${encodeURIComponent(id)}`, { headers: playerHeaders() });
+  if (!response.ok) throw new PlayerApiError("Enregistrement indisponible.", response.status);
+  return URL.createObjectURL(await response.blob());
+}
+
+export async function submitTranscription(id: string, fonText: string): Promise<void> {
+  await call("/game/transcribe", {
+    method: "POST",
+    headers: playerHeaders(),
+    body: JSON.stringify({ contribution_id: id, fon_text: fonText }),
+  });
+}

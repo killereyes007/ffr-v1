@@ -65,6 +65,18 @@ const textarea = ref<HTMLTextAreaElement | null>(null);
 const toast = ref("");
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
+interface DomainRow {
+  domain_id: string;
+  label: string;
+  phrases_available: number;
+  contributions: number;
+  validated: number;
+  audio_hours: number;
+  validated_audio_hours: number;
+  behind: boolean;
+}
+const domainRows = ref<DomainRow[]>([]);
+
 const decisionLabel: Record<Decision, string> = { valider: "Validé", corriger: "Corrigé puis validé", rejeter: "Rejeté" };
 
 function say(message: string) {
@@ -132,6 +144,11 @@ async function loadQueue() {
     const data = await api<{ items: QueueItem[] }>("/experts/api/queue?limit=50");
     items.value = data.items;
     current.value = 0;
+    try {
+      domainRows.value = (await api<{ domains: DomainRow[] }>("/admin/api/domains")).domains;
+    } catch {
+      domainRows.value = []; // le tableau est secondaire : la file reste utilisable
+    }
   } finally {
     loading.value = false;
   }
@@ -358,6 +375,27 @@ onBeforeUnmount(() => {
       </aside>
     </main>
 
+    <section v-if="expertName && domainRows.length" class="xo-exp-col xo-exp-domains" aria-label="Domaines">
+      <h2 class="xo-exp-h2">Domaines</h2>
+      <p class="xo-exp-help">Heures d'audio reçues et validées. Un domaine « en retard » a moins de la moitié de la moyenne : bon candidat pour une mission bonus.</p>
+      <table class="xo-exp-table">
+        <thead>
+          <tr><th>Domaine</th><th>Phrases</th><th>Reçues</th><th>Validées</th><th>Audio (h)</th><th>Validé (h)</th><th></th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="d in domainRows" :key="d.domain_id">
+            <th scope="row">{{ d.label }}</th>
+            <td>{{ d.phrases_available }}</td>
+            <td>{{ d.contributions }}</td>
+            <td>{{ d.validated }}</td>
+            <td>{{ d.audio_hours.toFixed(2) }}</td>
+            <td>{{ d.validated_audio_hours.toFixed(2) }}</td>
+            <td><span v-if="d.behind" class="xo-status" data-status="relecture">En retard</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
     <p v-if="toast" class="xo-exp-toast" role="status">{{ toast }}</p>
     <div class="xo-zigzag" aria-hidden="true"></div>
   </div>
@@ -405,4 +443,8 @@ onBeforeUnmount(() => {
 .xo-exp-review audio {
   width: 100%;
 }
+.xo-exp-domains { margin-top: 24px; overflow-x: auto; }
+.xo-exp-table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+.xo-exp-table th, .xo-exp-table td { padding: 8px 10px; text-align: right; border-bottom: 1px solid currentColor; }
+.xo-exp-table th[scope="row"], .xo-exp-table thead th:first-child { text-align: left; }
 </style>
