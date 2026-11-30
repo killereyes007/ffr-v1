@@ -287,6 +287,12 @@ def compute_dashboard_stats(dataset_dir) -> dict:
                 func.coalesce(func.sum(c.c.audio_seconds), 0.0),
                 func.coalesce(func.sum(case((c.c.review_status == "valide", c.c.audio_seconds), else_=0.0)), 0.0),
             ).where(c.c.review_status != "retire")).one()
+        ok = (c.c.review_status == "valide") & c.c.has_human_audio.is_(True)
+        has_text = func.length(func.trim(func.coalesce(c.c.fon_text, ""))) > 0
+        asr_pairs, asr_seconds, asr_speakers = conn.execute(
+            select(func.count(), func.coalesce(func.sum(c.c.audio_seconds), 0.0),
+                   func.count(func.distinct(c.c.speaker_id))).where(ok, has_text)).one()
+        asr_audio_only = conn.execute(select(func.count()).where(ok, ~has_text)).scalar_one()
         received = conn.execute(select(c.c.created_at).where(c.c.created_at >= since)).all()
         decisions = conn.execute(
             select(d.c.created_at, d.c.decision).where(d.c.created_at >= since)).all()
@@ -324,6 +330,16 @@ def compute_dashboard_stats(dataset_dir) -> dict:
             "validation_rate": round(by_status.get("valide", 0) / decided * 100) if decided else None,
             "auto_rejected": sum(reasons.values()),
             "suggestions_pending": bank_db.pending_suggestion_count(),
+        },
+        "asr": {
+            "pairs": asr_pairs,
+            "hours": round(float(asr_seconds) / 3600, 3),
+            "speakers": asr_speakers,
+            "audio_only_validated": asr_audio_only,
+            # Ordres de grandeur indicatifs (non mesurés sur ce projet) : à ajuster avec les linguistes.
+            "target_small_vocab_hours": 30,
+            "target_open_hours": 300,
+            "target_speakers": 100,
         },
         "by_status": by_status,
         "by_written": {(k or "inconnu"): v for k, v in by_written.items()},

@@ -282,6 +282,15 @@ interface Stats {
     auto_rejected: number;
     suggestions_pending: number;
   };
+  asr?: {
+    pairs: number;
+    hours: number;
+    speakers: number;
+    audio_only_validated: number;
+    target_small_vocab_hours: number;
+    target_open_hours: number;
+    target_speakers: number;
+  };
   by_status: Record<string, number>;
   received_daily: { date: string; recues?: number }[];
   decisions_daily: { date: string; valider?: number; corriger?: number; rejeter?: number }[];
@@ -1064,6 +1073,20 @@ onBeforeUnmount(() => {
               <li><strong>{{ stats?.totals.validated ?? 0 }}</strong><span>contributions validées</span></li>
               <li><strong>{{ stats?.totals.validated_audio_hours ?? 0 }}</strong><span>heures d'audio validées</span></li>
             </ul>
+            <div v-if="stats?.asr" class="xd-asr" aria-labelledby="asr-title">
+              <h3 id="asr-title">Préparation de la reconnaissance vocale</h3>
+              <ul class="xd-export-facts">
+                <li><strong>{{ stats.asr.pairs }}</strong><span>couples voix + texte validés</span></li>
+                <li><strong>{{ stats.asr.hours }}</strong><span>heures utilisables</span></li>
+                <li><strong>{{ stats.asr.speakers }}</strong><span>voix différentes</span></li>
+                <li><strong>{{ stats.asr.audio_only_validated }}</strong><span>validés sans texte (inutilisables pour l'instant)</span></li>
+              </ul>
+              <label>Petit vocabulaire : {{ stats.asr.hours }} / {{ stats.asr.target_small_vocab_hours }} h
+                <progress :value="Math.min(stats.asr.hours, stats.asr.target_small_vocab_hours)" :max="stats.asr.target_small_vocab_hours"></progress></label>
+              <label>Reconnaissance libre : {{ stats.asr.hours }} / {{ stats.asr.target_open_hours }} h
+                <progress :value="Math.min(stats.asr.hours, stats.asr.target_open_hours)" :max="stats.asr.target_open_hours"></progress></label>
+              <p class="xd-muted">Objectifs indicatifs, non mesurés sur ce projet : à ajuster avec les linguistes. Seuls les couples avec un texte en fon validé servent à entraîner un modèle.</p>
+            </div>
             <button class="xd-btn xd-btn--primary" type="button" :disabled="exporting" @click="downloadCorpus">
               <XoIcon name="download" /> {{ exporting ? "Préparation…" : "Télécharger le corpus (JSON)" }}
             </button>
@@ -1617,6 +1640,9 @@ onBeforeUnmount(() => {
   color: var(--d-muted);
   font-size: 0.8rem;
 }
+.xd-asr { display: grid; gap: 8px; margin: 14px 0; }
+.xd-asr h3 { margin: 0; font-size: 1rem; }
+.xd-asr progress { width: 100%; height: 10px; display: block; }
 .xd-kpis {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
