@@ -148,6 +148,54 @@ async def placement_submit(request: Request):
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
+@router.get("/player/progress")
+async def player_progress(request: Request):
+    """Niveau, points et progression du joueur, calculés d'après les validations des experts."""
+    speaker_id, key = player_api._speaker(request)
+    await player_api._call(player_db.check_key, speaker_id, key)
+    return await run_in_threadpool(bank_db.player_progress, speaker_id)
+
+
+@router.post("/admin/api/nominate")
+async def nominate_player(request: Request):
+    """Nomination d'un joueur au niveau « Gardien de la langue » (après sélection)."""
+    if not _is_admin(request):
+        raise HTTPException(status_code=403, detail="Accès refusé.")
+    payload = await player_api._json(request)
+    speaker_id = player_api._text(payload.get("speaker_id"), 80)
+    if not speaker_id:
+        raise HTTPException(status_code=400, detail="Identifiant du joueur obligatoire.")
+    await run_in_threadpool(bank_db.nominate, speaker_id, "admin")
+    return {"nominated": speaker_id}
+
+
+@router.post("/admin/api/placement/prompts")
+async def placement_prompt_add(request: Request):
+    """Ajoute une phrase du test (fournie par un locuteur) ; elle reste hors jeu jusqu'à validation."""
+    if not _is_admin(request):
+        raise HTTPException(status_code=403, detail="Accès refusé.")
+    payload = await player_api._json(request)
+    try:
+        prompt_id = await run_in_threadpool(
+            bank_db.add_prompt, player_api._text(payload.get("step_id"), 20),
+            player_api._text(payload.get("french_text"), 300),
+            player_api._text(payload.get("expected_fon"), 300),
+            player_api._text(payload.get("audio_file"), 200) or None,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"id": prompt_id, "status": "a_valider"}
+
+
+@router.post("/admin/api/placement/prompts/{prompt_id}/review")
+async def placement_prompt_review(prompt_id: str, request: Request):
+    if not _is_admin(request):
+        raise HTTPException(status_code=403, detail="Accès refusé.")
+    payload = await player_api._json(request)
+    await run_in_threadpool(bank_db.review_prompt, prompt_id, payload.get("approved") is True)
+    return {"id": prompt_id, "active": payload.get("approved") is True}
+
+
 @router.get("/game/images")
 async def images_list(domain: str = ""):
     """Seulement les images à licence vérifiée et sans visage reconnaissable."""

@@ -623,3 +623,57 @@ header .brand strong {
 }
 .xo-guide-tip p { margin: 0; font-weight: 600; }
 .xo-guide-tip svg { flex: none; width: 22px; height: 22px; }
+
+/* Choix de la difficulté et mission « Décris l'image » */
+.xo-difficulty {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+.xo-difficulty-label {
+  font-size: 0.82rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  opacity: 0.8;
+}
+.xo-difficulty-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.xo-difficulty-option {
+  display: grid;
+  gap: 2px;
+  min-height: 52px;
+  padding: 8px 14px;
+  border: 2px solid rgb(255 255 255 / 0.22);
+  border-radius: 14px;
+  background: rgb(255 255 255 / 0.06);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.xo-difficulty-option small {
+  opacity: 0.75;
+}
+.xo-difficulty-option.is-on {
+  border-color: #f2b632;
+  background: rgb(242 182 50 / 0.18);
+}
+.xo-scene {
+  margin: 0 0 12px;
+}
+.xo-scene img {
+  display: block;
+  width: 100%;
+  max-height: 260px;
+  object-fit: cover;
+  border-radius: 14px;
+}
+.xo-scene figcaption {
+  margin-top: 8px;
+  font-size: 0.92rem;
+  opacity: 0.85;
+}

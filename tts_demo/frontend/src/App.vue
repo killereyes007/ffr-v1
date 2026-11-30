@@ -26,15 +26,18 @@ import XoLogo from "./XoLogo.vue";
 import XoLeaf from "./XoLeaf.vue";
 import FonKeyboard from "./FonKeyboard.vue";
 import Transcribe from "./Transcribe.vue";
+import PlacementTest from "./PlacementTest.vue";
 import SuggestWord from "./SuggestWord.vue";
 import {
   deleteOnServer,
   fetchMyContributions,
+  fetchProgress,
   forgetLocalConsent,
   hasServerAccount,
   registerConsent,
   saveServerProfile,
   withdrawOnServer,
+  type PlayerProgress,
   type ServerContribution,
 } from "./playerApi";
 import { applyFonKey, type FonKey } from "./fonInput";
@@ -54,7 +57,19 @@ import {
   type Level,
 } from "./gamification";
 import { vXoTilt } from "./xoTilt";
-import { ROUND_SIZE, cheerFor, fetchDomainInfo, fetchRound, markSeen, roundVerdict, type DomainInfo, type RoundCard } from "./rounds";
+import {
+  ROUND_SIZE,
+  cheerFor,
+  fetchDomainInfo,
+  fetchRound,
+  loadDifficultyChoice,
+  markSeen,
+  roundVerdict,
+  saveDifficultyChoice,
+  type DifficultyChoice,
+  type DomainInfo,
+  type RoundCard,
+} from "./rounds";
 
 interface AudioCapture {
   stream: MediaStream;
@@ -70,6 +85,8 @@ interface DomainItem {
   id?: string;
   text: string;
   kind: "mot" | "phrase" | "paragraphe";
+  imageId?: string;
+  imageUrl?: string;
 }
 
 interface DomainStory {
@@ -421,7 +438,7 @@ const onboardingSlides: OnboardingSlide[] = [
   },
 ];
 
-const appStage = ref<"onboarding" | "identify" | "profile" | "writing-check" | "domains" | "ready">("ready");
+const appStage = ref<"onboarding" | "identify" | "profile" | "placement" | "writing-check" | "domains" | "ready">("ready");
 const onboardingSlideIndex = ref(0);
 const isLastOnboardingSlide = computed(
   () => onboardingSlideIndex.value === onboardingSlides.length - 1,
@@ -491,7 +508,7 @@ async function confirmIdentity() {
   consentView.value = getConsentDetails();
   logEvent("identify_complete", { speaker_label: speakerLabelInput.value });
   // Le profil n'est demandé que si la personne a accepté de le partager.
-  appStage.value = consentProfile.value ? "profile" : "writing-check";
+  appStage.value = consentProfile.value ? "profile" : "placement";
 }
 
 const profileSaving = ref(false);
@@ -516,7 +533,7 @@ async function confirmProfile() {
     }
   }
   saveProfile(profile);
-  appStage.value = "writing-check";
+  appStage.value = "placement";
 }
 
 function toggleDomainPref(id: string) {
@@ -542,6 +559,13 @@ function afterWritingCheck() {
   }
   appStage.value = "ready";
   goToPendingTarget();
+}
+
+function onPlacementDone(mode: "audio_text" | "audio_only") {
+  contributionModeChoice.value = mode;
+  saveContributionMode(mode);
+  logEvent("contribution_mode_chosen", { mode, via: "placement" });
+  afterWritingCheck();
 }
 
 function tryChooseAudioText() {
@@ -581,14 +605,55 @@ const savedContributions = ref(0);
 
 // --- Joueur : points d'effort, série, niveau (stockage local, voir gamification.ts) ---
 const game = ref(loadGame());
-const playerLevel = computed(() => levelFor(game.value.points));
+// Niveau et points : calculés par le serveur d'après les validations des experts
+// (voir progression.py). Hors ligne ou sans compte, repli sur le calcul local.
+const serverProgress = ref<PlayerProgress | null>(null);
+const playerLevel = computed(() =>
+  serverProgress.value
+    ? { n: serverProgress.value.level.n, name: serverProgress.value.level.name, min: 0 }
+    : levelFor(game.value.points),
+);
 const playerNext = computed(() => nextLevel(game.value.points));
+const shownPoints = computed(() => serverProgress.value?.points ?? game.value.points);
 const levelProgress = computed(() => {
+  if (serverProgress.value) return serverProgress.value.percent;
   const next = playerNext.value;
   if (!next) return 100;
   const start = playerLevel.value.min;
   return Math.round(((game.value.points - start) / (next.min - start)) * 100);
 });
+const levelHint = computed(() => {
+  const progress = serverProgress.value;
+  if (!progress) {
+    const next = playerNext.value;
+    return next ? `Encore ${next.min - game.value.points} points pour « ${next.name} »` : "Niveau maximum atteint";
+  }
+  const goal = progress.next;
+  if (!goal) return "Niveau maximum atteint";
+  const parts: string[] = [];
+  if (goal.sent_needed > 0) parts.push(`encore ${goal.sent_needed} contribution${goal.sent_needed > 1 ? "s" : ""}`);
+  if (goal.min_ratio > 0 && !goal.ratio_ok) parts.push(`${Math.round(goal.min_ratio * 100)} % de tes contributions relues validées`);
+  if (goal.nomination && goal.sent_needed === 0) parts.push("une nomination de l'équipe");
+  return parts.length ? `Pour « ${goal.name} » : ${parts.join(" et ")}` : `Bientôt « ${goal.name} »`;
+});
+const LEVEL_SEEN_KEY = "fonLevelSeen";
+async function refreshProgress() {
+  if (!hasServerAccount()) return;
+  try {
+    const progress = await fetchProgress();
+    serverProgress.value = progress;
+    let seen = 0;
+    try {
+      seen = Number(localStorage.getItem(LEVEL_SEEN_KEY)) || 0;
+      localStorage.setItem(LEVEL_SEEN_KEY, String(Math.max(seen, progress.level.n)));
+    } catch {
+      // stockage indisponible
+    }
+    if (seen && progress.level.n > seen) levelUp.value = { n: progress.level.n, name: progress.level.name, min: 0 };
+  } catch {
+    // le niveau local reste affiché
+  }
+}
 const streakDays = computed(() => streakOf(game.value.days));
 const lastAward = ref<Award | null>(null);
 const levelUp = ref<Level | null>(null);
@@ -646,7 +711,7 @@ async function setOptionalConsent(key: "profile" | "publication", value: boolean
 }
 function retakeWritingTest() {
   pendingTarget.value = null;
-  appStage.value = "writing-check";
+  appStage.value = "placement";
 }
 async function doWithdrawConsent() {
   accountBusy.value = true;
@@ -929,7 +994,7 @@ function enterApp(target: "game" | "assistant") {
   }
   if (!getContributionMode()) {
     pendingTarget.value = target;
-    appStage.value = "writing-check";
+    appStage.value = "placement";
     return;
   }
   pendingTarget.value = target;
@@ -1204,7 +1269,13 @@ function showCard(i: number) {
   if (!card) return;
   roundIndex.value = i;
   if (domains.some((d) => d.id === card.domain_id)) selectedDomainId.value = card.domain_id;
-  selectedItem.value = { id: card.id, text: card.text, kind: card.kind };
+  selectedItem.value = {
+    id: card.id,
+    text: card.text,
+    kind: card.kind,
+    imageId: card.image_id,
+    imageUrl: card.image_url,
+  };
   itemFinished.value = false;
   contributionFrench.value = card.text;
   contributionFon.value = "";
@@ -1213,6 +1284,20 @@ function showCard(i: number) {
   setGameStatus("");
   markSeen(card.id);
   logEvent("round_card_shown", { domain_id: card.domain_id, index: i });
+}
+
+const difficultyChoice = ref<DifficultyChoice>(loadDifficultyChoice());
+const DIFFICULTY_OPTIONS: { id: DifficultyChoice; label: string; hint: string }[] = [
+  { id: "auto", label: "Automatique", hint: "Selon ton niveau" },
+  { id: "mot", label: "Facile", hint: "Des mots" },
+  { id: "phrase", label: "Moyen", hint: "Des phrases" },
+  { id: "paragraphe", label: "Difficile", hint: "De courts textes" },
+  { id: "image", label: "Décris l'image", hint: "Une image à raconter" },
+];
+function chooseDifficulty(choice: DifficultyChoice) {
+  difficultyChoice.value = choice;
+  saveDifficultyChoice(choice);
+  logEvent("difficulty_chosen", { choice });
 }
 
 async function startRound(domainId: string | null) {
@@ -1237,7 +1322,7 @@ async function startRound(domainId: string | null) {
   logEvent("round_start", { domain_id: domainId ?? "mix", level: playerLevel.value.n });
   roundLoading.value = true;
   try {
-    roundCards.value = await fetchRound(domainId, playerLevel.value.n);
+    roundCards.value = await fetchRound(domainId, playerLevel.value.n, difficultyChoice.value);
   } catch {
     roundCards.value = localRound(domainId);
   } finally {
@@ -1393,6 +1478,7 @@ async function saveContribution() {
           contributionMode.value === "domain" && selectedItem.value
             ? kindToDifficulty[selectedItem.value.kind]
             : null,
+        image_id: contributionMode.value === "domain" ? selectedItem.value?.imageId ?? null : null,
         french_text: contributionFrench.value.trim(),
         fon_text: hasWrittenFon.value ? contributionFon.value.trim() : "",
         contribution_mode: hasWrittenFon.value ? "audio_text" : "audio_only",
@@ -1420,7 +1506,8 @@ async function saveContribution() {
     const award = awardPoints(domainId, POINTS_VOICE + (hasWrittenFon.value ? POINTS_WRITE : 0));
     lastAward.value = award;
     game.value = loadGame();
-    if (award.leveledUp) levelUp.value = award.leveledUp;
+    if (award.leveledUp && !serverProgress.value) levelUp.value = award.leveledUp;
+    void refreshProgress();
     addContribution({
       id: String(Date.now()),
       at: Date.now(),
@@ -1823,6 +1910,7 @@ async function handleInstallClick() {
 }
 
 onMounted(() => {
+  void refreshProgress();
   fetchDomainInfo()
     .then((list) => {
       domainInfo.value = Object.fromEntries(list.map((d) => [d.id, d]));
@@ -1853,7 +1941,7 @@ onMounted(() => {
   } else {
     const storedMode = getContributionMode();
     if (!storedMode) {
-      appStage.value = "writing-check";
+      appStage.value = "placement";
     } else {
       contributionModeChoice.value = storedMode;
     }
@@ -2061,6 +2149,12 @@ onBeforeUnmount(() => {
       </section>
     </main>
 
+    <main v-else-if="appStage === 'placement'" class="onboarding-screen xo-stage">
+      <div class="xo-zigzag" aria-hidden="true"></div>
+      <XoCube />
+      <PlacementTest @done="onPlacementDone" @skip="appStage = 'writing-check'" />
+    </main>
+
     <main v-else-if="appStage === 'writing-check'" class="onboarding-screen xo-stage">
       <div class="xo-zigzag" aria-hidden="true"></div>
       <XoCube />
@@ -2229,14 +2323,33 @@ onBeforeUnmount(() => {
           <div class="xo-hud-top">
             <span class="xo-level"><b>{{ playerLevel.n }}</b> {{ playerLevel.name }}</span>
             <span class="xo-chip"><XoIcon name="flame" /> {{ streakDays }} jour{{ streakDays > 1 ? "s" : "" }}</span>
-            <span class="xo-chip"><XoIcon name="star" /> {{ game.points }} pts</span>
+            <span class="xo-chip"><XoIcon name="star" /> {{ shownPoints }} pts</span>
           </div>
           <div class="xo-progress" role="progressbar" aria-label="Progression vers le niveau suivant" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="levelProgress">
             <span :style="{ width: levelProgress + '%' }"></span>
           </div>
           <p class="xo-hud-next">
-            {{ playerNext ? `Encore ${playerNext.min - game.points} points pour « ${playerNext.name} »` : "Niveau maximum atteint" }}
+            {{ levelHint }}
           </p>
+        </div>
+
+        <div class="xo-difficulty" role="radiogroup" aria-label="Difficulté des cartes">
+          <span class="xo-difficulty-label">Ce que tu veux jouer</span>
+          <div class="xo-difficulty-options">
+            <button
+              v-for="option in DIFFICULTY_OPTIONS"
+              :key="option.id"
+              type="button"
+              role="radio"
+              class="xo-difficulty-option"
+              :class="{ 'is-on': difficultyChoice === option.id }"
+              :aria-checked="difficultyChoice === option.id"
+              @click="chooseDifficulty(option.id)"
+            >
+              <strong>{{ option.label }}</strong>
+              <small>{{ option.hint }}</small>
+            </button>
+          </div>
         </div>
 
         <article v-if="dailyMission" v-xo-tilt class="xo-daily">
@@ -2454,7 +2567,11 @@ onBeforeUnmount(() => {
         <span class="xo-kicker xo-kicker--dark">{{ contributionMode === "domain" ? "Mission · Dire" : "Phrase libre" }}</span>
         <template v-if="contributionMode === 'domain'">
           <p class="xo-context">{{ selectedDomain?.label }}</p>
-          <p class="xo-phrase">{{ contributionFrench }}</p>
+          <figure v-if="selectedItem?.imageUrl" class="xo-scene">
+            <img :src="selectedItem.imageUrl" :alt="contributionFrench" loading="lazy" />
+            <figcaption>Décris cette image en fon : {{ contributionFrench }}</figcaption>
+          </figure>
+          <p v-else class="xo-phrase">{{ contributionFrench }}</p>
           <p v-if="canSwipeSkip" class="xo-swipe-hint" aria-hidden="true">
             <span>‹</span> Glisse la carte pour passer cette phrase <span>›</span>
           </p>
@@ -2470,7 +2587,9 @@ onBeforeUnmount(() => {
             :disabled="contributionRecording || contributionSaving"
           ></textarea>
         </template>
-        <p class="xo-instruction">Dis cette phrase en fon, avec tes mots.</p>
+        <p class="xo-instruction">
+          {{ selectedItem?.imageUrl ? "Dis en fon ce que tu vois, avec tes mots." : "Dis cette phrase en fon, avec tes mots." }}
+        </p>
 
         <div class="xo-mic-zone xo-mic-zone--light">
           <button
@@ -2621,14 +2740,14 @@ onBeforeUnmount(() => {
         <p class="xo-pseudo"><XoIcon name="user" /> {{ speakerName }}</p>
         <div class="xo-hud-top">
           <span class="xo-level"><b>{{ playerLevel.n }}</b> {{ playerLevel.name }}</span>
-          <span class="xo-chip"><XoIcon name="star" /> {{ game.points }} pts</span>
+          <span class="xo-chip"><XoIcon name="star" /> {{ shownPoints }} pts</span>
           <span class="xo-chip"><XoIcon name="flame" /> {{ streakDays }} jour{{ streakDays > 1 ? "s" : "" }}</span>
         </div>
         <div class="xo-progress" role="progressbar" aria-label="Progression vers le niveau suivant" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="levelProgress">
           <span :style="{ width: levelProgress + '%' }"></span>
         </div>
         <p class="xo-hud-next">
-          {{ playerNext ? `Encore ${playerNext.min - game.points} points pour « ${playerNext.name} »` : "Niveau maximum atteint" }}
+          {{ levelHint }}
         </p>
       </section>
 

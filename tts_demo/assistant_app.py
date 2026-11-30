@@ -67,6 +67,7 @@ ALLOWED_ANALYTICS_EVENTS = {
     "mission_start",
     "mission_complete",
     "auto_rejected",
+    "difficulty_chosen",
     "recording_start",
     "recording_complete",
     "self_review_checked",
@@ -199,6 +200,7 @@ def persist_training_phrase(
     difficulty=None,
     consent_version=None,
     audio_quality=None,
+    image_id=None,
 ):
     phrase_dir = DATASET_DIR / "phrase-pairs"
     phrase_dir.mkdir(parents=True, exist_ok=True)
@@ -235,6 +237,7 @@ def persist_training_phrase(
             game_db.WRITTEN_AUTHOR if fon_text.strip() else game_db.WRITTEN_NONE
         ),
         "audio_quality": audio_quality,
+        "image_id": image_id,
         "contribution_mode": contribution_mode,
         "synthesized_audio_file": (
             "fon_synthesized.wav" if synthesized_audio else None
@@ -283,6 +286,7 @@ def persist_training_phrase(
         written_status=metadata["written_status"],
         audio_seconds=metadata["human_audio_duration_seconds"],
         quality=audio_quality,
+        image_id=image_id,
     )
 
     encoded_synthesis = (
@@ -1080,12 +1084,21 @@ async def game_round_request(
     level: int = 1,
     size: int = 5,
     exclude: str = "",
+    focus: str = "",
 ):
     exclude_ids = [e for e in exclude.split(",") if e][:300]
+    focus = focus.strip() if focus.strip() in ("mot", "phrase", "paragraphe", "image") else ""
     try:
-        cards = await run_in_threadpool(
-            game_db.draw_round, domain.strip() or None, level, size, exclude_ids
-        )
+        cards = []
+        if focus == "image":
+            cards = await run_in_threadpool(
+                bank_db.image_cards, domain.strip() or None, size, exclude_ids
+            )
+        if not cards:  # pas d'image disponible : manche ordinaire
+            cards = await run_in_threadpool(
+                game_db.draw_round, domain.strip() or None, level, size, exclude_ids,
+                None if focus == "image" else (focus or None),
+            )
     except Exception as error:
         LOGGER.exception("Tirage de la manche impossible")
         raise HTTPException(status_code=503, detail="Contenu du jeu indisponible.") from error
@@ -1431,6 +1444,11 @@ async def save_training_phrase_request(request: Request):
             detail="Merci de confirmer que la phrase et l'enregistrement sont corrects.",
         )
 
+    image_id = payload.get("image_id")
+    if image_id is not None:
+        if not isinstance(image_id, str) or not await run_in_threadpool(bank_db.is_playable_image, image_id):
+            raise HTTPException(status_code=400, detail="Cette image n'est pas disponible.")
+
     human_audio = decode_training_phrase_audio(payload.get("human_audio"), "L'audio humain")
     if human_audio is None:
         raise HTTPException(
@@ -1474,6 +1492,7 @@ async def save_training_phrase_request(request: Request):
             difficulty,
             consent["consent_version"],
             audio_quality,
+            image_id,
         )
     except Exception as error:
         LOGGER.exception("Could not save a consented Fon phrase pair")

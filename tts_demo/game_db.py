@@ -215,7 +215,8 @@ ROUND_RECIPES = {
 }
 
 
-def draw_round(domain_id: str | None, level: int, size: int, exclude: list[str]) -> list[dict]:
+def draw_round(domain_id: str | None, level: int, size: int, exclude: list[str],
+               focus: str | None = None) -> list[dict]:
     """Tire au hasard les cartes d'une manche, sans répéter celles déjà vues.
 
     domain_id None = mélange de tous les domaines.
@@ -227,6 +228,8 @@ def draw_round(domain_id: str | None, level: int, size: int, exclude: list[str])
     # adapte la recette à la taille demandée (5 par défaut)
     for kind, share in zip(("mot", "phrase", "paragraphe"), base):
         wanted[kind] = round(share * size / 5)
+    if focus in wanted:  # difficulté choisie par le joueur : une seule sorte de cartes
+        wanted = {kind: (size if kind == focus else 0) for kind in wanted}
     while sum(wanted.values()) < size:
         wanted["phrase" if level > 1 else "mot"] += 1
     while sum(wanted.values()) > size:
@@ -300,6 +303,7 @@ def record_contribution(
     written_status=None,
     audio_seconds=None,
     quality=None,
+    image_id=None,
 ) -> None:
     """Copie des métadonnées dans la base ; ne doit jamais bloquer l'envoi."""
     try:
@@ -318,6 +322,7 @@ def record_contribution(
                 mission_id=mission_id, difficulty=difficulty, consent_version=consent_version,
                 written_status=written_status, audio_seconds=audio_seconds,
                 quality=json.dumps(quality) if quality else None,
+                image_id=image_id,
             ))
     except Exception:  # noqa: BLE001 - la copie en base est secondaire
         logger.exception("Copie de la contribution en base impossible")

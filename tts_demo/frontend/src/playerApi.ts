@@ -213,3 +213,68 @@ export async function fetchMySuggestions(): Promise<MySuggestion[]> {
   });
   return data.suggestions;
 }
+
+// ------------------------------------------------ Niveau et points (serveur) ---
+
+export interface PlayerProgress {
+  level: { n: number; name: string };
+  sent: number;
+  validated: number;
+  rejected: number;
+  validation_rate: number | null;
+  effort_points: number;
+  validated_points: number;
+  points: number;
+  percent: number;
+  next: { n: number; name: string; sent_needed: number; min_ratio: number; ratio_ok: boolean; nomination: boolean } | null;
+}
+
+/** Niveau calculé par le serveur d'après les validations des experts. */
+export async function fetchProgress(): Promise<PlayerProgress> {
+  return call<PlayerProgress>("/player/progress", { method: "GET", headers: playerHeaders() });
+}
+
+// --------------------------------------------------------- Test de placement ---
+
+export interface PlacementPrompt {
+  id: string;
+  french_text: string | null;
+  expected_fon: string | null;
+  audio_file: string | null;
+}
+
+export interface PlacementStep {
+  id: "ecoute" | "voix" | "lecture" | "ecrit" | "tons";
+  label: string;
+  instruction: string;
+  needs_writing: boolean;
+  prompts: PlacementPrompt[];
+}
+
+export interface PlacementResult {
+  recommended_mode: "voix_ecrit" | "voix_seule";
+  passed_steps: number;
+  can_retake?: boolean;
+  retake_after?: string;
+}
+
+export async function fetchPlacementSteps(): Promise<PlacementStep[]> {
+  const data = await call<{ steps: PlacementStep[] }>("/game/placement/steps", { method: "GET" });
+  return data.steps;
+}
+
+export async function fetchPlacementResult(): Promise<PlacementResult | null> {
+  const data = await call<{ result: PlacementResult | null }>("/game/placement/result", {
+    method: "GET",
+    headers: playerHeaders(),
+  });
+  return data.result;
+}
+
+export async function submitPlacement(steps: Record<string, boolean>): Promise<PlacementResult> {
+  return call<PlacementResult>("/game/placement/result", {
+    method: "POST",
+    headers: playerHeaders(),
+    body: JSON.stringify({ steps }),
+  });
+}

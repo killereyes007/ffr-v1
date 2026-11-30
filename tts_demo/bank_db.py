@@ -15,6 +15,7 @@ from sqlalchemy import (
 )
 
 import game_db
+import progression
 
 metadata = game_db.metadata
 
@@ -67,6 +68,13 @@ placement_results_t = Table(
     Index("ix_placement_speaker", "speaker_id"),
 )
 
+nominations_t = Table(
+    "nominations", metadata,
+    Column("speaker_id", String(80), primary_key=True),
+    Column("nominated_at", DateTime(timezone=True), nullable=False),
+    Column("nominated_by", String(80)),
+)
+
 bonus_missions_t = Table(
     "bonus_missions", metadata,
     Column("id", String(36), primary_key=True),
@@ -102,6 +110,46 @@ def init_schema() -> None:
         ]
         if rows:
             conn.execute(insert(placement_steps_t), rows)
+    seed_scene_images()
+
+
+# Illustrations originales du projet (dessins vectoriels sans visage, dossier
+# frontend/public/images/scenes). Une description française par image ; la
+# description en fon est apportée par les joueurs.
+SCENE_IMAGES = [
+    ("sante", "scene-sante.svg", "Un centre de santé avec une croix verte, un banc et un arbre."),
+    ("education", "scene-education.svg", "Une salle de classe avec un tableau noir, un cahier et des crayons."),
+    ("religion_traditions", "scene-arbre.svg", "Un grand arbre à palabres avec des bancs en dessous, au coucher du soleil."),
+    ("agriculture", "scene-champ.svg", "Un champ de maïs avec une houe et un panier de récolte."),
+    ("commerce_marche", "scene-marche.svg", "Un étal de marché avec des mangues, des tomates et une balance."),
+    ("administration", "scene-mairie.svg", "Une mairie avec un drapeau et un grand escalier."),
+    ("metiers_travail", "scene-atelier.svg", "Un atelier avec un marteau, une enclume et des outils."),
+    ("salutations", "scene-mains.svg", "Deux mains qui se serrent devant le soleil levant."),
+    ("famille", "scene-maison.svg", "Une maison familiale avec une cour, un puits et un manguier."),
+    ("nombres_argent", "scene-argent.svg", "Des pièces, des billets et une balance sur une table."),
+    ("ceremonies_culture", "scene-tambours.svg", "Des tambours et un pagne coloré préparés pour une fête."),
+    ("proverbes_contes", "scene-feu.svg", "Un feu de camp sous les étoiles, avec des nattes autour."),
+    ("transport_ville", "scene-moto.svg", "Une moto-taxi sur une route de ville, avec un feu tricolore."),
+]
+SCENE_LICENSE = "CC0 — illustration originale du projet"
+SCENE_AUTHOR = "Illustration du projet Xó Jeu"
+
+
+def seed_scene_images() -> None:
+    """Ajoute les illustrations du projet (sans doublon). Créées pour le projet : pas de tiers."""
+    with game_db.engine().begin() as conn:
+        known_domains = {r[0] for r in conn.execute(select(game_db.domains_t.c.id))}
+        known = {r[0] for r in conn.execute(select(images_t.c.file_name))}
+        for domain_id, file_name, alt in SCENE_IMAGES:
+            if file_name in known:
+                continue
+            conn.execute(insert(images_t).values(
+                id=str(uuid.uuid5(uuid.NAMESPACE_URL, "xo-scene/" + file_name)),
+                domain_id=domain_id if domain_id in known_domains else None,
+                file_name=file_name, alt_text=alt, author=SCENE_AUTHOR, license=SCENE_LICENSE,
+                license_proof="Dessin vectoriel réalisé pour le projet, sans élément de tiers.",
+                license_verified=True, recognizable_face=False, status="valide", created_at=_now(),
+            ))
 
 
 def _now() -> datetime:
@@ -143,6 +191,86 @@ def playable_images(domain_id: str | None = None, limit: int = 20) -> list[dict]
         return [dict(r) for r in conn.execute(q).mappings()]
 
 
+def is_playable_image(image_id: str) -> bool:
+    with game_db.engine().connect() as conn:
+        return conn.execute(select(images_t.c.id).where(
+            images_t.c.id == image_id, images_t.c.status == "valide",
+            images_t.c.license_verified.is_(True), images_t.c.recognizable_face.is_(False),
+        )).first() is not None
+
+
+IMAGE_URL_PREFIX = "/game-assets/images/scenes/"
+
+
+def image_cards(domain_id: str | None, size: int, exclude: list[str]) -> list[dict]:
+    """Cartes « Décris l'image » : seulement des images à licence vérifiée."""
+    import random
+    rows = playable_images(domain_id, limit=200)
+    fresh = [r for r in rows if "img:" + r["id"] not in set(exclude)] or rows
+    chosen = random.sample(fresh, min(max(1, size), len(fresh)))
+    labels = {d["id"]: d["label"] for d in game_db.list_domains()}
+    return [{
+        "id": "img:" + r["id"], "domain_id": r["domain_id"] or "libre",
+        "domain_label": labels.get(r["domain_id"], "Image"),
+        "kind": "phrase", "difficulty": "moyen", "text": r["alt_text"],
+        "image_id": r["id"], "image_url": IMAGE_URL_PREFIX + r["file_name"],
+    } for r in chosen]
+
+
+# ------------------------------------------------------------ progression ---
+
+def player_progress(speaker_id: str) -> dict:
+    ct = game_db.contributions_t
+    with game_db.engine().connect() as conn:
+        counts = dict(conn.execute(
+            select(ct.c.review_status, func.count()).where(ct.c.speaker_id == speaker_id)
+            .group_by(ct.c.review_status)).all())
+        nominated = conn.execute(select(nominations_t.c.speaker_id).where(
+            nominations_t.c.speaker_id == speaker_id)).first() is not None
+    sent = sum(n for status, n in counts.items() if status != "retire")
+    return progression.compute(sent, counts.get("valide", 0), counts.get("rejete_expert", 0), nominated)
+
+
+def nominate(speaker_id: str, by: str | None = None) -> None:
+    with game_db.engine().begin() as conn:
+        if conn.execute(select(nominations_t.c.speaker_id).where(
+                nominations_t.c.speaker_id == speaker_id)).first():
+            return
+        conn.execute(insert(nominations_t).values(
+            speaker_id=speaker_id, nominated_at=_now(), nominated_by=by))
+
+
+# --------------------------------------------------------------- placement ---
+
+def add_prompt(step_id: str, french_text: str | None, expected_fon: str | None,
+               audio_file: str | None = None) -> str:
+    if step_id not in {s[0] for s in PLACEMENT_STEPS}:
+        raise ValueError("Étape inconnue.")
+    prompt_id = str(uuid.uuid4())
+    with game_db.engine().begin() as conn:
+        conn.execute(insert(placement_prompts_t).values(
+            id=prompt_id, step_id=step_id, french_text=french_text, expected_fon=expected_fon,
+            audio_file=audio_file, status="a_valider", active=False))
+    return prompt_id
+
+
+def review_prompt(prompt_id: str, approved: bool) -> None:
+    """Seul un locuteur / un expert met une phrase du test en jeu."""
+    with game_db.engine().begin() as conn:
+        conn.execute(update(placement_prompts_t).where(placement_prompts_t.c.id == prompt_id).values(
+            status="valide" if approved else "rejete", active=approved))
+
+
+def active_prompts() -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {}
+    with game_db.engine().connect() as conn:
+        for r in conn.execute(select(placement_prompts_t).where(placement_prompts_t.c.active.is_(True))).mappings():
+            out.setdefault(r["step_id"], []).append({
+                "id": r["id"], "french_text": r["french_text"],
+                "expected_fon": r["expected_fon"], "audio_file": r["audio_file"]})
+    return out
+
+
 # --------------------------------------------------------------- placement ---
 
 def placement_steps() -> list[dict]:
@@ -153,8 +281,10 @@ def placement_steps() -> list[dict]:
             select(placement_prompts_t.c.step_id, func.count())
             .where(placement_prompts_t.c.active.is_(True)).group_by(placement_prompts_t.c.step_id)
         ).all())
+    prompts = active_prompts()
     for step in steps:
         step["prompts_ready"] = counts.get(step["id"], 0)
+        step["prompts"] = prompts.get(step["id"], [])
     return steps
 
 

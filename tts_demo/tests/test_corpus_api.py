@@ -175,6 +175,53 @@ class CorpusApiTests(unittest.TestCase):
 
     # ------------------------------------------- structure étendue (B) ---
 
+    def test_progress_follows_expert_validation(self):
+        me = self.player("niveau-1")
+        self.assertEqual(self.client.get("/player/progress", headers=me).json()["level"]["n"], 1)
+        ids = [self.add("niveau-1") for _ in range(50)]
+        got = self.client.get("/player/progress", headers=me).json()
+        self.assertEqual((got["sent"], got["level"]["n"], got["points"]), (50, 2, 250))
+        c = game_db.contributions_t
+        with game_db.engine().begin() as conn:
+            conn.execute(c.update().where(c.c.id.in_(ids[:10])).values(review_status="valide"))
+            conn.execute(c.update().where(c.c.id == ids[10]).values(review_status="retire"))
+        got = self.client.get("/player/progress", headers=me).json()
+        self.assertEqual((got["sent"], got["validated"], got["points"]), (49, 10, 345))
+        self.assertEqual(self.client.get("/player/progress").status_code in (400, 403), True)
+
+    def test_nomination_needs_admin(self):
+        self.assertEqual(self.client.post("/admin/api/nominate", json={"speaker_id": "x"}).status_code, 403)
+        ok = self.client.post("/admin/api/nominate", headers=ADMIN, json={"speaker_id": "x"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+
+    def test_difficulty_choice_gives_only_that_kind(self):
+        for kind in ("mot", "phrase"):
+            cards = game_db.draw_round("sante", 1, 5, [], focus=kind)
+            self.assertEqual({c["kind"] for c in cards}, {kind}, kind)
+        # peu de paragraphes par domaine : la manche en contient d'abord, puis se complète
+        cards = game_db.draw_round("sante", 1, 5, [], focus="paragraphe")
+        self.assertEqual(len(cards), 5)
+        self.assertEqual(sum(c["kind"] == "paragraphe" for c in cards), 3)
+
+    def test_scene_images_are_playable_and_become_image_cards(self):
+        images = self.client.get("/game/images").json()["images"]
+        self.assertGreaterEqual(len(images), 13)
+        cards = bank_db.image_cards("sante", 5, [])
+        self.assertTrue(cards and all(c["image_id"] and c["image_url"].endswith(".svg") for c in cards))
+        self.assertTrue(bank_db.is_playable_image(cards[0]["image_id"]))
+        self.assertFalse(bank_db.is_playable_image("inconnue"))
+
+    def test_placement_prompts_stay_out_until_approved(self):
+        added = self.client.post("/admin/api/placement/prompts", headers=ADMIN,
+                                 json={"step_id": "ecrit", "french_text": "le dos", "expected_fon": "xxx"})
+        self.assertEqual(added.status_code, 200, added.text)
+        step = lambda: next(s for s in self.client.get("/game/placement/steps").json()["steps"] if s["id"] == "ecrit")
+        self.assertEqual(step()["prompts"], [])
+        self.client.post(f"/admin/api/placement/prompts/{added.json()['id']}/review", headers=ADMIN, json={"approved": True})
+        self.assertEqual(len(step()["prompts"]), 1)
+        bad = self.client.post("/admin/api/placement/prompts", headers=ADMIN, json={"step_id": "magie"})
+        self.assertEqual(bad.status_code, 400)
+
     def test_placement_rule_and_retake_delay(self):
         me = self.player("moi")
         steps = self.client.get("/game/placement/steps").json()["steps"]
@@ -197,15 +244,18 @@ class CorpusApiTests(unittest.TestCase):
         self.assertEqual(bad.status_code, 400)
 
     def test_image_is_playable_only_with_verified_licence_and_no_face(self):
+        listed = lambda: {i["file_name"] for i in self.client.get("/game/images").json()["images"]}
+        base = len(listed())  # les illustrations du projet sont déjà là
         created = self.client.post("/admin/api/images", headers=ADMIN, json={
             "file_name": "marche.jpg", "alt_text": "Un étal de légumes", "license": "CC BY 4.0",
-            "domain_id": "commerce"}).json()
-        self.assertEqual(self.client.get("/game/images").json()["images"], [])
+            "domain_id": "commerce_marche"}).json()
+        self.assertNotIn("marche.jpg", listed())
         url = f"/admin/api/images/{created['id']}/review"
         self.client.post(url, headers=ADMIN, json={"license_verified": True, "recognizable_face": True})
-        self.assertEqual(self.client.get("/game/images").json()["images"], [])
+        self.assertNotIn("marche.jpg", listed())
         self.client.post(url, headers=ADMIN, json={"license_verified": True, "recognizable_face": False})
-        self.assertEqual(len(self.client.get("/game/images").json()["images"]), 1)
+        self.assertIn("marche.jpg", listed())
+        self.assertEqual(len(listed()), base + 1)
         self.assertEqual(self.client.post("/admin/api/images", json={}).status_code, 403)
 
     def test_bonus_missions_open_for_lagging_domains_once(self):

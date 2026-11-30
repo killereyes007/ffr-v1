@@ -9,6 +9,31 @@ export interface RoundCard {
   kind: "mot" | "phrase" | "paragraphe";
   difficulty: "facile" | "moyen" | "difficile";
   text: string;
+  /** Mission « Décris l'image » : l'image à décrire. */
+  image_id?: string;
+  image_url?: string;
+}
+
+/** Difficulté choisie par le joueur : « auto » suit son niveau. */
+export type DifficultyChoice = "auto" | "mot" | "phrase" | "paragraphe" | "image";
+const DIFFICULTY_KEY = "fonDifficultyChoice";
+const CHOICES: DifficultyChoice[] = ["auto", "mot", "phrase", "paragraphe", "image"];
+
+export function loadDifficultyChoice(): DifficultyChoice {
+  try {
+    const raw = localStorage.getItem(DIFFICULTY_KEY) as DifficultyChoice | null;
+    return raw && CHOICES.includes(raw) ? raw : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+export function saveDifficultyChoice(choice: DifficultyChoice): void {
+  try {
+    localStorage.setItem(DIFFICULTY_KEY, choice);
+  } catch {
+    // stockage indisponible : le choix reste valable pour cette session
+  }
 }
 
 export interface DomainInfo {
@@ -40,13 +65,18 @@ export function markSeen(id: string): void {
   }
 }
 
-export async function fetchRound(domainId: string | null, level: number): Promise<RoundCard[]> {
+export async function fetchRound(
+  domainId: string | null,
+  level: number,
+  focus: DifficultyChoice = "auto",
+): Promise<RoundCard[]> {
   const params = new URLSearchParams({
     level: String(level),
     size: String(ROUND_SIZE),
     exclude: loadSeen().slice(-200).join(","),
   });
   if (domainId) params.set("domain", domainId);
+  if (focus !== "auto") params.set("focus", focus);
   const response = await fetch(`/game/round?${params.toString()}`);
   if (!response.ok) throw new Error(`round ${response.status}`);
   const data = (await response.json()) as { cards?: RoundCard[] };

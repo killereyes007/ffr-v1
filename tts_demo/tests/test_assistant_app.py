@@ -378,6 +378,31 @@ class AssistantAppTests(unittest.TestCase):
         )
         synthesize.assert_not_called()
 
+    def test_image_description_is_stored_with_its_image_and_unknown_images_are_refused(self):
+        import bank_db
+        import game_db
+        from sqlalchemy import select
+
+        bank_db.seed_scene_images()
+        image = bank_db.image_cards("famille", 1, [])[0]
+        with tempfile.TemporaryDirectory() as dataset_directory:
+            ok, _ = self.post_phrase(
+                dataset_directory, french_text=image["text"], fon_text="", contribution_mode="audio_only",
+                content_mode="phrases", mission_id="famille", mission_title="Famille", source="famille",
+                image_id=image["image_id"],
+            )
+            self.assertEqual(ok.status_code, 200, ok.text)
+            c = game_db.contributions_t
+            with game_db.engine().connect() as conn:
+                row = conn.execute(select(c.c.image_id).where(c.c.id == ok.json()["sample_id"])).first()
+            self.assertEqual(row[0], image["image_id"])
+            bad, _ = self.post_phrase(
+                dataset_directory, french_text="x", fon_text="", contribution_mode="audio_only",
+                content_mode="phrases", mission_id="famille", mission_title="Famille", source="famille",
+                image_id="inconnue",
+            )
+            self.assertEqual(bad.status_code, 400)
+
     def post_phrase(self, dataset_directory, **overrides):
         body = {
             "consent": True,
