@@ -255,6 +255,10 @@ class CorpusApiTests(unittest.TestCase):
         for domain in game_db.list_domains():
             self.assertGreaterEqual(domain["counts"].get("mot", 0), 200, domain["id"])
 
+    def test_every_domain_starts_with_at_least_200_phrases(self):
+        for domain in game_db.list_domains():
+            self.assertGreaterEqual(domain["counts"].get("phrase", 0), 200, domain["id"])
+
     def test_player_suggestion_is_pending_then_accepted_into_the_domain(self):
         me = self.player("moi")
         created = self.suggest(me, "la calebasse neuve", "famille")

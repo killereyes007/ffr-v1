@@ -551,6 +551,25 @@ def _merge_words() -> None:
 
 _merge_words()
 
+# Phrases : au moins 200 « phrase » par domaine (voir content_phrases.py)
+from content_phrases import EXTRA_PHRASES  # noqa: E402
+
+
+def _merge_phrases() -> None:
+    for domain_id, block in EXTRA_PHRASES.items():
+        kinds = CONTENT[domain_id]
+        seen = {line.strip().lower() for line in kinds["phrase"].splitlines() if line.strip()}
+        added = []
+        for line in block.splitlines():
+            text = line.strip()
+            if text and text.lower() not in seen:
+                seen.add(text.lower())
+                added.append(text)
+        kinds["phrase"] = kinds["phrase"].rstrip("\n") + "\n" + "\n".join(added) + "\n"
+
+
+_merge_phrases()
+
 
 def iter_items():
     """Produit (domain_id, kind, texte, position) pour tout le contenu."""
