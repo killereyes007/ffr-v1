@@ -140,3 +140,18 @@ La « zone d'attente » reste la table `contributions` et le dossier `phrase-pai
 
 Routes : `GET /game/placement/steps`, `GET|POST /game/placement/result` (joueur ; 409 avant la date de reprise), `GET /game/images`, `GET /game/bonus-missions`, et en admin (`X-Admin-Token`) `POST /admin/api/images`, `POST /admin/api/images/{id}/review`, `POST /admin/api/bonus-missions/refresh`.
 Règle du test : étapes Lecture, Écrit et Tons réussies -> « Voix + écrit », sinon « Voix seule ». Aucune image ni phrase du test n'est fournie : la structure est prête, le contenu reste à apporter.
+
+### Mots et suggestions
+
+- Chaque domaine démarre avec **au moins 200 mots et expressions** en français (`content_mots.py`, fusionné dans `game_content.py` sans doublon). Les phrases restent à 20 par domaine pour l'instant. Tout est à faire relire.
+- Table `word_suggestions` : un joueur propose un mot ou une phrase pour un domaine ; un expert l'accepte (elle devient un élément jouable du domaine, créé avec son id stable) ou la refuse avec une raison visible par le joueur.
+- Règles : français seulement (lettres latines), 6 mots et 60 caractères au plus pour un mot, 20 mots et 160 caractères pour une phrase, 20 propositions par jour et par joueur, refus si le mot existe déjà ou est déjà en attente. Les propositions d'un joueur sont effacées avec ses données.
+
+| Route | Effet |
+| --- | --- |
+| `POST /game/suggestions` (joueur) | `domain_id`, `kind` (`mot` / `phrase`), `french_text` |
+| `GET /game/suggestions/mine` (joueur) | ses propositions et leur statut |
+| `GET /experts/api/suggestions?status=` (expert) | `a_valider` (défaut), `accepte`, `refuse` ou `all` |
+| `POST /experts/api/suggestions/{id}/decision` (expert) | `accepter` ou `refuser` (+ `reason` obligatoire) |
+
+Interface experts : vue « Suggestions de mots » avec DataTables (tri, recherche, pagination) et filtres Select2 ; les tableaux Domaines et Journal des décisions utilisent aussi DataTables. Interface joueur : carte « Propose un mot » sur l'écran des domaines.

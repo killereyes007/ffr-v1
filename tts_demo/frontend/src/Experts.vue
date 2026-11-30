@@ -5,6 +5,8 @@ import { applyFonKey, type FonKey } from "./fonInput";
 import XoIcon from "./XoIcon.vue";
 import XoLogo from "./XoLogo.vue";
 import { setTheme, themePref, type ThemePref } from "./theme";
+import DataTable from "./DataTable.vue";
+import Select2 from "./Select2.vue";
 
 // Espace experts : file de relecture réelle. Accès : <url du jeu>#/experts
 // Chaque expert a son jeton (variable serveur EXPERT_TOKENS) ; chaque décision
@@ -152,6 +154,7 @@ async function loadQueue() {
     items.value = data.items;
     current.value = 0;
     void loadStats();
+    if (view.value === "suggestions") void loadSuggestions();
     try {
       domainRows.value = (await api<{ domains: DomainRow[] }>("/admin/api/domains")).domains;
     } catch {
@@ -262,7 +265,7 @@ function onKey(e: KeyboardEvent) {
 
 // ----------------------------------------------------------- dashboard ---
 
-type View = "overview" | "queue" | "domains" | "team" | "export";
+type View = "overview" | "queue" | "suggestions" | "domains" | "team" | "export";
 type IconName = InstanceType<typeof XoIcon>["$props"]["name"];
 
 interface Stats {
@@ -277,6 +280,7 @@ interface Stats {
     validated_audio_hours: number;
     validation_rate: number | null;
     auto_rejected: number;
+    suggestions_pending: number;
   };
   by_status: Record<string, number>;
   received_daily: { date: string; recues?: number }[];
@@ -297,7 +301,7 @@ const VIEW_KEY = "xoExpertView";
 function readView(): View {
   try {
     const v = sessionStorage.getItem(VIEW_KEY);
-    if (v === "overview" || v === "queue" || v === "domains" || v === "team" || v === "export") return v;
+    if (v === "overview" || v === "queue" || v === "suggestions" || v === "domains" || v === "team" || v === "export") return v;
   } catch {
     // stockage indisponible : on démarre sur la vue d'ensemble
   }
@@ -319,6 +323,7 @@ const domainFilter = ref("");
 const navEntries: { id: View; label: string; icon: IconName }[] = [
   { id: "overview", label: "Vue d'ensemble", icon: "home" },
   { id: "queue", label: "File de relecture", icon: "list" },
+  { id: "suggestions", label: "Suggestions de mots", icon: "chat" },
   { id: "domains", label: "Domaines", icon: "building" },
   { id: "team", label: "Activité de l'équipe", icon: "people" },
   { id: "export", label: "Export du corpus", icon: "download" },
@@ -361,6 +366,8 @@ const currentSubtitle = computed(() => {
       return `Bonjour ${expertName.value}, voici l'état du corpus.`;
     case "queue":
       return `${pendingTotal.value} contribution${pendingTotal.value > 1 ? "s" : ""} en attente de ta relecture.`;
+    case "suggestions":
+      return "Mots et expressions proposés par les joueurs.";
     case "domains":
       return "Heures d'audio et phrases par domaine.";
     case "team":
@@ -525,6 +532,166 @@ async function downloadCorpus() {
   }
 }
 
+// ------------------------------------------- DataTables, suggestions de mots ---
+
+const esc = (value: unknown) =>
+  String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+const badge = (tone: string, label: string) => `<span class="xd-badge" data-tone="${tone}">${esc(label)}</span>`;
+
+const domainTableRows = computed(() => domainView.value.map((d) => ({ ...d })));
+const domainColumns = [
+  { title: "Domaine", data: "label", className: "dt-left" },
+  { title: "Éléments", data: "phrases_available" },
+  { title: "Reçues", data: "contributions" },
+  { title: "Validées", data: "validated" },
+  { title: "Audio (h)", data: "audio_hours", render: (v: number) => Number(v).toFixed(2) },
+  { title: "Validé (h)", data: "validated_audio_hours", render: (v: number) => Number(v).toFixed(2) },
+  {
+    title: "Validation",
+    data: "pct",
+    render: (v: number, type: string) =>
+      type === "display"
+        ? `<div class="xd-meter" role="progressbar" aria-valuenow="${v}" aria-valuemin="0" aria-valuemax="100"><span style="width:${v}%"></span></div>`
+        : v,
+  },
+  {
+    title: "État",
+    data: "behind",
+    render: (v: boolean, type: string) => (type === "display" ? (v ? badge("warn", "En retard") : "") : v ? 1 : 0),
+  },
+];
+
+const journalRows = computed(() =>
+  (stats.value?.recent_decisions ?? []).map((r) => ({
+    created_at: r.created_at ?? "",
+    decision: r.decision,
+    text: r.french_text ?? "Contribution",
+    expert: r.expert,
+    domain: domainName(r.domain_id),
+    reason: r.reason ?? "",
+  })),
+);
+const journalColumns = [
+  { title: "Date", data: "created_at", render: (v: string, type: string) => (type === "display" ? esc(formatDate(v)) : v) },
+  {
+    title: "Décision",
+    data: "decision",
+    render: (v: Decision, type: string) => (type === "display" ? badge(decisionTone[v], decisionLabel[v]) : v),
+  },
+  { title: "Contribution", data: "text", render: (v: string, type: string) => (type === "display" ? esc(v) : v), className: "dt-left" },
+  { title: "Expert", data: "expert", className: "dt-left" },
+  { title: "Domaine", data: "domain", className: "dt-left" },
+  { title: "Raison", data: "reason", render: (v: string, type: string) => (type === "display" ? esc(v) : v), className: "dt-left" },
+];
+
+interface Suggestion {
+  id: string;
+  domain_id: string;
+  domain_label: string | null;
+  kind: "mot" | "phrase";
+  french_text: string;
+  status: "a_valider" | "accepte" | "refuse";
+  reason: string | null;
+  reviewed_by: string | null;
+  created_at: string | null;
+}
+const suggestions = ref<Suggestion[]>([]);
+const suggestionStatus = ref("a_valider");
+const suggestionError = ref("");
+const refusing = ref<Suggestion | null>(null);
+const refuseReason = ref("");
+const suggestionStatusOptions = [
+  { id: "a_valider", label: "À valider" },
+  { id: "accepte", label: "Acceptées" },
+  { id: "refuse", label: "Refusées" },
+  { id: "all", label: "Toutes" },
+];
+const SUGGESTION_BADGE: Record<string, [string, string]> = {
+  a_valider: ["info", "À valider"],
+  accepte: ["ok", "Acceptée"],
+  refuse: ["bad", "Refusée"],
+};
+const suggestionColumns = [
+  { title: "Mot ou expression", data: "french_text", className: "dt-left", render: (v: string, type: string) => (type === "display" ? `<strong>${esc(v)}</strong>` : v) },
+  { title: "Domaine", data: "domain_label", className: "dt-left", render: (v: string | null, type: string) => (type === "display" ? esc(v ?? "") : (v ?? "")) },
+  { title: "Type", data: "kind", className: "dt-left" },
+  { title: "Proposé le", data: "created_at", render: (v: string | null, type: string) => (type === "display" ? esc(formatDate(v)) : (v ?? "")) },
+  {
+    title: "Statut",
+    data: "status",
+    className: "dt-left",
+    render: (v: string, type: string, row: Suggestion) => {
+      if (type !== "display") return v;
+      const [tone, label] = SUGGESTION_BADGE[v] ?? ["muted", v];
+      return badge(tone, label) + (row.reason ? ` <small class="xd-muted">${esc(row.reason)}</small>` : "");
+    },
+  },
+  {
+    title: "Actions",
+    data: null,
+    orderable: false,
+    searchable: false,
+    render: (_: unknown, type: string, row: Suggestion) =>
+      type === "display" && row.status === "a_valider"
+        ? `<div class="xd-row-actions"><button type="button" class="xd-mini xd-mini--ok" data-action="accept" data-id="${esc(row.id)}">Accepter</button><button type="button" class="xd-mini xd-mini--bad" data-action="refuse" data-id="${esc(row.id)}">Refuser</button></div>`
+        : "",
+  },
+];
+
+async function loadSuggestions() {
+  try {
+    const data = await api<{ suggestions: Suggestion[] }>(`/experts/api/suggestions?status=${suggestionStatus.value}`);
+    suggestions.value = data.suggestions;
+    suggestionError.value = "";
+  } catch (error) {
+    if (token.value) suggestionError.value = error instanceof Error ? error.message : "Suggestions indisponibles.";
+  }
+}
+watch(suggestionStatus, () => void loadSuggestions());
+watch(view, (next) => {
+  if (next === "suggestions") void loadSuggestions();
+});
+
+async function decideSuggestion(entry: Suggestion, decision: "accepter" | "refuser", reasonText?: string) {
+  if (sending.value) return false;
+  sending.value = true;
+  suggestionError.value = "";
+  try {
+    await api(`/experts/api/suggestions/${entry.id}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ decision, reason: reasonText ?? null }),
+    });
+    say(decision === "accepter" ? `« ${entry.french_text} » ajouté au domaine.` : "Suggestion refusée.");
+    await Promise.all([loadSuggestions(), loadStats()]);
+    return true;
+  } catch (error) {
+    suggestionError.value = error instanceof Error ? error.message : "La décision n'a pas pu être enregistrée.";
+    return false;
+  } finally {
+    sending.value = false;
+  }
+}
+
+function onSuggestionAction(action: string, id: string) {
+  const entry = suggestions.value.find((x) => x.id === id);
+  if (!entry) return;
+  if (action === "accept") void decideSuggestion(entry, "accepter");
+  else if (action === "refuse") {
+    refuseReason.value = "";
+    suggestionError.value = "";
+    refusing.value = entry;
+  }
+}
+
+async function confirmRefuse() {
+  if (!refusing.value) return;
+  if (!refuseReason.value.trim()) {
+    suggestionError.value = "Indique la raison du refus.";
+    return;
+  }
+  if (await decideSuggestion(refusing.value, "refuser", refuseReason.value.trim())) refusing.value = null;
+}
+
 onMounted(() => {
   window.addEventListener("keydown", onKey);
   lightQuery.addEventListener("change", onSystemTheme);
@@ -615,6 +782,7 @@ onBeforeUnmount(() => {
             <XoIcon :name="entry.icon" />
             <span>{{ entry.label }}</span>
             <b v-if="entry.id === 'queue' && pendingTotal" class="xo-dash-pill">{{ pendingTotal }}</b>
+            <b v-else-if="entry.id === 'suggestions' && stats?.totals.suggestions_pending" class="xo-dash-pill">{{ stats.totals.suggestions_pending }}</b>
           </button>
         </nav>
 
@@ -765,10 +933,7 @@ onBeforeUnmount(() => {
               </header>
               <div class="xd-filters">
                 <input v-model="search" class="xd-field" type="search" placeholder="Rechercher…" aria-label="Rechercher dans la file" />
-                <select v-model="domainFilter" class="xd-field" aria-label="Filtrer par domaine">
-                  <option value="">Tous les domaines</option>
-                  <option v-for="d in queueDomains" :key="d.id" :value="d.id">{{ d.label }}</option>
-                </select>
+                <Select2 v-model="domainFilter" :options="queueDomains" label="Filtrer par domaine" placeholder="Tous les domaines" allow-clear />
               </div>
               <p v-if="!filteredItems.length" class="xd-empty">{{ items.length ? "Aucun résultat pour ce filtre." : "Rien à relire pour le moment." }}</p>
               <ul class="xd-queue-list">
@@ -837,6 +1002,21 @@ onBeforeUnmount(() => {
             </aside>
           </div>
 
+          <!-- ---------- Suggestions de mots ---------- -->
+          <section v-else-if="view === 'suggestions'" class="xd-card" aria-labelledby="sugg-title">
+            <header class="xd-card-head">
+              <h2 id="sugg-title">Mots et expressions proposés</h2>
+              <div class="xd-sugg-filter">
+                <Select2 v-model="suggestionStatus" :options="suggestionStatusOptions" label="Filtrer par statut" />
+              </div>
+            </header>
+            <p v-if="suggestionError" class="xd-dash-alert" role="alert">{{ suggestionError }}</p>
+            <p class="xd-muted xd-sugg-help">
+              Accepter ajoute le mot au domaine : il est jouable tout de suite. Refuser garde ta raison, visible par le joueur.
+            </p>
+            <DataTable :rows="suggestions" :columns="suggestionColumns" :order="[[3, 'desc']]" label="Suggestions de mots" @action="onSuggestionAction" />
+          </section>
+
           <!-- ---------- Domaines ---------- -->
           <section v-else-if="view === 'domains'" class="xd-card" aria-labelledby="domains-title">
             <header class="xd-card-head">
@@ -844,27 +1024,7 @@ onBeforeUnmount(() => {
               <span class="xd-muted">Un domaine « en retard » a moins de la moitié de la moyenne : bon candidat pour une mission bonus.</span>
             </header>
             <p v-if="!domainView.length" class="xd-empty">Aucune donnée de domaine.</p>
-            <div v-else class="xd-table-wrap">
-              <table class="xd-table">
-                <thead>
-                  <tr><th>Domaine</th><th>Phrases</th><th>Reçues</th><th>Validées</th><th>Audio (h)</th><th>Validé (h)</th><th class="xd-col-bar">Validation</th><th></th></tr>
-                </thead>
-                <tbody>
-                  <tr v-for="d in domainView" :key="d.domain_id">
-                    <th scope="row">{{ d.label }}</th>
-                    <td>{{ d.phrases_available }}</td>
-                    <td>{{ d.contributions }}</td>
-                    <td>{{ d.validated }}</td>
-                    <td>{{ d.audio_hours.toFixed(2) }}</td>
-                    <td>{{ d.validated_audio_hours.toFixed(2) }}</td>
-                    <td class="xd-col-bar">
-                      <div class="xd-meter" role="progressbar" :aria-valuenow="d.pct" aria-valuemin="0" aria-valuemax="100" :aria-label="`Validées ${d.label}`"><span :style="{ width: d.pct + '%' }"></span></div>
-                    </td>
-                    <td><span v-if="d.behind" class="xd-badge" data-tone="warn">En retard</span></td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+            <DataTable v-else :rows="domainTableRows" :columns="domainColumns" :order="[[2, 'desc']]" :page-length="25" label="Avancement par domaine" />
           </section>
 
           <!-- ---------- Équipe ---------- -->
@@ -892,15 +1052,7 @@ onBeforeUnmount(() => {
             <section class="xd-card xd-card--wide" aria-labelledby="feed-title">
               <header class="xd-card-head"><h2 id="feed-title">Journal des décisions</h2></header>
               <p v-if="!stats?.recent_decisions.length" class="xd-empty">Aucune décision enregistrée.</p>
-              <ul v-else class="xd-feed">
-                <li v-for="(r, i) in stats.recent_decisions" :key="i">
-                  <span class="xd-badge" :data-tone="decisionTone[r.decision]">{{ decisionLabel[r.decision] }}</span>
-                  <div>
-                    <p>{{ r.french_text || "Contribution" }}</p>
-                    <small>{{ r.expert }} · {{ domainName(r.domain_id) }} · {{ formatDate(r.created_at) }}<template v-if="r.reason"> · « {{ r.reason }} »</template></small>
-                  </div>
-                </li>
-              </ul>
+              <DataTable v-else :rows="journalRows" :columns="journalColumns" :order="[[0, 'desc']]" label="Journal des décisions" />
             </section>
           </div>
 
@@ -918,6 +1070,19 @@ onBeforeUnmount(() => {
             <p class="xd-muted">Les fichiers audio se copient avec le script <code>export_corpus.py</code> sur le serveur.</p>
           </section>
         </main>
+      </div>
+
+      <div v-if="refusing" class="xd-modal" role="dialog" aria-modal="true" aria-labelledby="refuse-title" @keydown.esc="refusing = null">
+        <div class="xd-modal-box">
+          <h2 id="refuse-title">Refuser « {{ refusing.french_text }} »</h2>
+          <label class="xd-label" for="refuse-reason">Raison (visible par le joueur)</label>
+          <input id="refuse-reason" v-model="refuseReason" class="xd-field" type="text" maxlength="300" placeholder="Ex. : trop vague, déjà couvert, orthographe…" @keydown.enter="confirmRefuse" />
+          <p v-if="suggestionError" class="xd-dash-alert" role="alert">{{ suggestionError }}</p>
+          <div class="xd-actions">
+            <button class="xd-btn xd-btn--bad" type="button" :disabled="sending" @click="confirmRefuse">Refuser</button>
+            <button class="xd-btn xd-btn--ghost" type="button" @click="refusing = null">Annuler</button>
+          </div>
+        </div>
       </div>
 
       <p v-if="toast" class="xd-toast" role="status">{{ toast }}</p>
@@ -1987,5 +2152,270 @@ textarea.xd-field {
     transition: none !important;
     scroll-behavior: auto !important;
   }
+}
+</style>
+
+<!-- Styles non « scoped » : les éléments générés par DataTables et Select2 n'ont pas l'attribut de portée. -->
+<style>
+/* ---- DataTables et Select2 aux couleurs du thème ---- */
+.xd-datatable {
+  --dt-row-hover: 0, 0, 0;
+  color: var(--d-text);
+}
+.xd-datatable .dt-container {
+  color: var(--d-text);
+}
+.xd-datatable table.dataTable {
+  width: 100%;
+  border-collapse: collapse;
+  color: var(--d-text);
+}
+.xd-datatable table.dataTable thead th,
+.xd-datatable table.dataTable thead td {
+  padding: 12px 10px;
+  border-bottom: 1px solid var(--d-border);
+  color: var(--d-muted);
+  font-size: 0.75rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  text-align: right;
+  background: transparent;
+}
+.xd-datatable table.dataTable thead th.dt-left,
+.xd-datatable table.dataTable thead th:first-child {
+  text-align: left;
+}
+.xd-datatable table.dataTable tbody td,
+.xd-datatable table.dataTable tbody th {
+  padding: 11px 10px;
+  border-top: 1px solid var(--d-border);
+  background: transparent;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.xd-datatable table.dataTable tbody td.dt-left,
+.xd-datatable table.dataTable tbody td:first-child {
+  text-align: left;
+}
+.xd-datatable table.dataTable tbody td,
+.xd-datatable table.dataTable tbody th {
+  box-shadow: none !important;
+}
+.xd-datatable table.dataTable thead th.dt-left,
+.xd-datatable table.dataTable thead th.dt-left .dt-column-title {
+  text-align: left;
+}
+.xd-datatable table.dataTable tbody tr:hover > * {
+  background: var(--d-surface-2);
+  box-shadow: none;
+}
+.xd-datatable table.dataTable.display tbody tr > .dt-type-numeric,
+.xd-datatable table.dataTable tbody tr > .sorting_1 {
+  background: transparent;
+}
+.xd-datatable table.dataTable thead > tr > th.dt-orderable-asc:hover,
+.xd-datatable table.dataTable thead > tr > th.dt-orderable-desc:hover {
+  outline: none;
+  color: var(--d-text);
+}
+.xd-datatable table.dataTable thead .dt-column-order::before,
+.xd-datatable table.dataTable thead .dt-column-order::after {
+  color: var(--d-muted);
+}
+.xd-datatable table.dataTable td .xd-meter {
+  min-width: 90px;
+}
+.xd-datatable .dt-search input,
+.xd-datatable .dt-length select {
+  min-height: 38px;
+  padding: 6px 12px;
+  border: 1px solid var(--d-border);
+  border-radius: 10px;
+  background: var(--d-bg);
+  color: var(--d-text);
+  font: inherit;
+}
+.xd-datatable .dt-search,
+.xd-datatable .dt-length,
+.xd-datatable .dt-info {
+  color: var(--d-muted);
+  font-size: 0.88rem;
+}
+.xd-datatable .dt-layout-row {
+  margin: 8px 0;
+}
+.xd-datatable .dt-paging .dt-paging-button {
+  min-width: 34px;
+  margin: 0 2px;
+  padding: 4px 10px;
+  border: 1px solid transparent !important;
+  border-radius: 10px;
+  background: transparent !important;
+  color: var(--d-text) !important;
+}
+.xd-datatable .dt-paging .dt-paging-button:hover:not(.disabled) {
+  border-color: var(--d-border) !important;
+  background: var(--d-surface-2) !important;
+  color: var(--d-text) !important;
+}
+.xd-datatable .dt-paging .dt-paging-button.current {
+  border-color: var(--d-accent) !important;
+  background: var(--d-accent) !important;
+  color: var(--d-accent-ink) !important;
+  font-weight: 800;
+}
+.xd-datatable .dt-paging .dt-paging-button.disabled {
+  opacity: 0.4;
+}
+.xd-row-actions {
+  display: inline-flex;
+  gap: 6px;
+}
+.xd-mini {
+  padding: 5px 12px;
+  border: 1px solid var(--d-border);
+  border-radius: 999px;
+  background: var(--d-surface-2);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+.xd-mini--ok {
+  border-color: var(--d-ok);
+  color: var(--d-ok);
+}
+.xd-mini--bad {
+  border-color: var(--d-bad);
+  color: var(--d-bad);
+}
+.xd-mini:hover {
+  filter: brightness(1.15);
+}
+.xd-sugg-filter {
+  width: min(240px, 100%);
+}
+.xd-sugg-help {
+  margin: 0 0 12px;
+}
+.xd-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgb(5 6 20 / 0.6);
+}
+.xd-modal-box {
+  display: grid;
+  gap: 10px;
+  width: min(460px, 100%);
+  padding: 22px;
+  border: 1px solid var(--d-border);
+  border-radius: 18px;
+  background: var(--d-surface);
+  box-shadow: 0 20px 60px rgb(0 0 0 / 0.5);
+}
+.xd-modal-box h2 {
+  margin: 0;
+  font-size: 1.05rem;
+  color: var(--d-text);
+}
+
+/* Badges et jauges dans les cellules DataTables (HTML généré) */
+.xo-dash .xd-badge {
+  --tone: var(--d-muted);
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tone) 18%, transparent);
+  color: var(--tone);
+  font-size: 0.74rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+.xo-dash .xd-badge[data-tone="ok"] { --tone: var(--d-ok); }
+.xo-dash .xd-badge[data-tone="info"] { --tone: var(--d-info); }
+.xo-dash .xd-badge[data-tone="warn"] { --tone: var(--d-warn); }
+.xo-dash .xd-badge[data-tone="bad"] { --tone: var(--d-bad); }
+.xo-dash .xd-datatable .xd-meter {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--d-surface-2);
+  box-shadow: inset 0 0 0 1px var(--d-border);
+}
+.xo-dash .xd-datatable .xd-meter span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--d-ok);
+}
+
+/* Select2 */
+.xo-dash .select2-container {
+  width: 100% !important;
+}
+.xo-dash .select2-container--default .select2-selection--single {
+  display: flex;
+  align-items: center;
+  height: 42px;
+  border: 1px solid var(--d-border);
+  border-radius: 12px;
+  background: var(--d-bg);
+}
+.xo-dash .select2-container--default .select2-selection--single .select2-selection__rendered {
+  flex: 1;
+  padding: 0 38px 0 12px;
+  color: var(--d-text);
+  line-height: 40px;
+}
+.xo-dash .select2-container--default .select2-selection--single .select2-selection__placeholder {
+  color: var(--d-muted);
+}
+.xo-dash .select2-container--default .select2-selection--single .select2-selection__arrow {
+  top: 0;
+  right: 8px;
+  height: 40px;
+}
+.xo-dash .select2-container--default .select2-selection--single .select2-selection__arrow b {
+  border-color: var(--d-muted) transparent transparent;
+}
+.xo-dash .select2-container--default .select2-selection--single .select2-selection__clear {
+  margin-right: 6px;
+  color: var(--d-muted);
+}
+.xo-dash .select2-container--default.select2-container--focus .select2-selection--single,
+.xo-dash .select2-container--default.select2-container--open .select2-selection--single {
+  border-color: var(--d-accent);
+}
+.xo-dash .select2-dropdown {
+  overflow: hidden;
+  border: 1px solid var(--d-border);
+  border-radius: 12px;
+  background: var(--d-surface);
+  color: var(--d-text);
+  box-shadow: 0 14px 40px rgb(0 0 0 / 0.35);
+}
+.xo-dash .select2-container--default .select2-search--dropdown .select2-search__field {
+  border: 1px solid var(--d-border);
+  border-radius: 8px;
+  background: var(--d-bg);
+  color: var(--d-text);
+}
+.xo-dash .select2-container--default .select2-results__option {
+  padding: 8px 12px;
+  color: var(--d-text);
+}
+.xo-dash .select2-container--default .select2-results__option--highlighted[aria-selected],
+.xo-dash .select2-container--default .select2-results__option--highlighted.select2-results__option--selectable {
+  background: var(--d-accent);
+  color: var(--d-accent-ink);
+}
+.xo-dash .select2-container--default .select2-results__option--selected:not(.select2-results__option--highlighted),
+.xo-dash .select2-container--default .select2-results__option[aria-selected="true"]:not(.select2-results__option--highlighted) {
+  background: var(--d-surface-2);
+  color: var(--d-text);
 }
 </style>

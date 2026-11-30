@@ -26,6 +26,7 @@ import XoLogo from "./XoLogo.vue";
 import XoLeaf from "./XoLeaf.vue";
 import FonKeyboard from "./FonKeyboard.vue";
 import Transcribe from "./Transcribe.vue";
+import SuggestWord from "./SuggestWord.vue";
 import {
   deleteOnServer,
   fetchMyContributions,
@@ -345,7 +346,12 @@ const QUALITY_TIPS: Record<string, string> = {
   trop_long: "Cette phrase est longue : enregistre-la en deux parties.",
   caracteres: "Utilise le clavier fon pour écrire : certains signes ne sont pas acceptés.",
 };
+const suggesting = ref(false); // « Propose un mot »
 const transcribing = ref(false); // mission « Écris ce que tu entends »
+function onSuggestionSent(points: number) {
+  awardPoints("libre", points);
+  game.value = loadGame();
+}
 function onTranscribed(points: number) {
   awardPoints("libre", points);
   game.value = loadGame();
@@ -2212,6 +2218,12 @@ onBeforeUnmount(() => {
         @close="transcribing = false"
         @done="onTranscribed"
       />
+      <SuggestWord
+        v-else-if="suggesting && !selectedDomain"
+        :domains="domains.map((d) => ({ id: d.id, label: d.label }))"
+        @close="suggesting = false"
+        @sent="onSuggestionSent"
+      />
       <section v-else-if="!selectedDomain" class="xo-play">
         <div class="xo-hud" aria-label="Ta progression">
           <div class="xo-hud-top">
@@ -2247,6 +2259,14 @@ onBeforeUnmount(() => {
           <span>
             <strong>Écris ce que tu entends</strong>
             <small>Écoute un enregistrement et écris-le en fon. +{{ POINTS_WRITE }} points.</small>
+          </span>
+        </button>
+
+        <button class="xo-mix" type="button" @click="suggesting = true">
+          <span class="xo-mix-icon"><XoIcon name="chat" /></span>
+          <span>
+            <strong>Propose un mot</strong>
+            <small>Il manque un mot ou une expression ? Ajoute-le au jeu.</small>
           </span>
         </button>
 

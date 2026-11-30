@@ -9,11 +9,17 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "datatables.net-dt": "^3.1.6",
+    "datatables.net-responsive-dt": "^4.1.1",
+    "jquery": "^3.7.1",
+    "select2": "^4.2.0",
     "vue": "^3.5.13"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^5.2.1",
+    "@types/jquery": "^3.5.34",
     "@types/node": "^22.13.4",
+    "@types/select2": "^4.0.63",
+    "@vitejs/plugin-vue": "^5.2.1",
     "typescript": "~5.7.3",
     "vite": "^6.1.0",
     "vue-tsc": "^3.3.14"

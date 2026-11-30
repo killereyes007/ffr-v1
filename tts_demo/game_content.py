@@ -532,6 +532,25 @@ from content_cahier import EXTRA_CONTENT, EXTRA_DOMAINS  # noqa: E402
 DOMAINS.extend(EXTRA_DOMAINS)
 CONTENT.update(EXTRA_CONTENT)
 
+# Mots et expressions supplémentaires : au moins 200 « mot » par domaine (voir content_mots.py)
+from content_mots import EXTRA_WORDS  # noqa: E402
+
+
+def _merge_words() -> None:
+    for domain_id, block in EXTRA_WORDS.items():
+        kinds = CONTENT[domain_id]
+        seen = {line.strip().lower() for line in kinds["mot"].splitlines() if line.strip()}
+        added = []
+        for line in block.splitlines():
+            word = line.strip()
+            if word and word.lower() not in seen:
+                seen.add(word.lower())
+                added.append(word)
+        kinds["mot"] = kinds["mot"].rstrip("\n") + "\n" + "\n".join(added) + "\n"
+
+
+_merge_words()
+
 
 def iter_items():
     """Produit (domain_id, kind, texte, position) pour tout le contenu."""

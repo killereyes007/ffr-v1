@@ -246,7 +246,7 @@ def compute_dashboard_stats(dataset_dir) -> dict:
         recent = conn.execute(
             select(d.c.expert_name, d.c.decision, d.c.reason, d.c.created_at, c.c.domain_id, c.c.french_text)
             .join(c, c.c.id == d.c.contribution_id, isouter=True)
-            .order_by(d.c.created_at.desc()).limit(12)).mappings().all()
+            .order_by(d.c.created_at.desc()).limit(100)).mappings().all()
     reasons: Counter = Counter()
     events_file = dataset_dir / "analytics-events.jsonl"
     if events_file.is_file():
@@ -275,6 +275,7 @@ def compute_dashboard_stats(dataset_dir) -> dict:
             "validated_audio_hours": round(float(validated_seconds) / 3600, 2),
             "validation_rate": round(by_status.get("valide", 0) / decided * 100) if decided else None,
             "auto_rejected": sum(reasons.values()),
+            "suggestions_pending": bank_db.pending_suggestion_count(),
         },
         "by_status": by_status,
         "by_written": {(k or "inconnu"): v for k, v in by_written.items()},
@@ -295,3 +296,50 @@ def compute_dashboard_stats(dataset_dir) -> dict:
 async def expert_stats(request: Request):
     player_api._expert(request)
     return await run_in_threadpool(compute_dashboard_stats, player_api._dir())
+
+
+# ------------------------------------------------ suggestions de mots (routes) ---
+
+async def _suggestion_call(fn, *args):
+    try:
+        return await run_in_threadpool(fn, *args)
+    except bank_db.SuggestionError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.message) from error
+
+
+@router.post("/game/suggestions")
+async def suggestion_add(request: Request):
+    """Un joueur propose un mot ou une expression en français pour un domaine."""
+    speaker_id = await _consenting_player(request)
+    payload = await player_api._json(request)
+    return await _suggestion_call(
+        bank_db.add_suggestion, speaker_id,
+        str(payload.get("domain_id") or ""), str(payload.get("kind") or "mot"), str(payload.get("french_text") or ""),
+    )
+
+
+@router.get("/game/suggestions/mine")
+async def suggestion_mine(request: Request):
+    speaker_id = await _consenting_player(request)
+    return {"suggestions": await run_in_threadpool(bank_db.my_suggestions, speaker_id)}
+
+
+@router.get("/experts/api/suggestions")
+async def suggestion_list(request: Request, status: str = "a_valider"):
+    player_api._expert(request)
+    wanted = None if status == "all" else status
+    return {"suggestions": await run_in_threadpool(bank_db.list_suggestions, wanted)}
+
+
+@router.post("/experts/api/suggestions/{suggestion_id}/decision")
+async def suggestion_decision(suggestion_id: str, request: Request):
+    expert = player_api._expert(request)
+    payload = await player_api._json(request)
+    decision = payload.get("decision")
+    if decision not in ("accepter", "refuser"):
+        raise HTTPException(status_code=400, detail="Décision invalide.")
+    return await _suggestion_call(
+        bank_db.decide_suggestion, suggestion_id, expert, decision == "accepter",
+        payload.get("reason") if isinstance(payload.get("reason"), str) else None,
+        payload.get("french_text") if isinstance(payload.get("french_text"), str) else None,
+    )

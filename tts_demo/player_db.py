@@ -278,6 +278,7 @@ def delete_player_rows(speaker_id: str, deleted_ids: list[str]) -> None:
             .where(consents_t.c.speaker_id == speaker_id, consents_t.c.withdrawn_at.is_(None))
             .values(withdrawn_at=_now())
         )
+        conn.execute(delete(bank_db.word_suggestions_t).where(bank_db.word_suggestions_t.c.speaker_id == speaker_id))
         conn.execute(delete(bank_db.placement_results_t).where(bank_db.placement_results_t.c.speaker_id == speaker_id))
         conn.execute(delete(players_t).where(players_t.c.speaker_id == speaker_id))
         conn.execute(insert(data_deletions_t).values(

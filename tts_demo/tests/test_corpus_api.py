@@ -245,6 +245,67 @@ class CorpusApiTests(unittest.TestCase):
         self.assertEqual(len(data["recent_decisions"]), 2)
         self.assertEqual(self.client.get("/experts/api/stats").status_code, 403)
 
+    # ------------------------------------------------- suggestions de mots ---
+
+    def suggest(self, headers, text="le tam-tam", domain="famille", kind="mot"):
+        return self.client.post("/game/suggestions", headers=headers,
+                                json={"domain_id": domain, "kind": kind, "french_text": text})
+
+    def test_every_domain_starts_with_at_least_200_words(self):
+        for domain in game_db.list_domains():
+            self.assertGreaterEqual(domain["counts"].get("mot", 0), 200, domain["id"])
+
+    def test_player_suggestion_is_pending_then_accepted_into_the_domain(self):
+        me = self.player("moi")
+        created = self.suggest(me, "la calebasse neuve", "famille")
+        self.assertEqual(created.status_code, 200, created.text)
+        listed = self.client.get("/experts/api/suggestions", headers=EXPERT).json()["suggestions"]
+        self.assertEqual(listed[0]["french_text"], "la calebasse neuve")
+        before = next(d for d in game_db.list_domains() if d["id"] == "famille")["counts"]["mot"]
+        url = f"/experts/api/suggestions/{created.json()['id']}/decision"
+        accepted = self.client.post(url, headers=EXPERT, json={"decision": "accepter"})
+        self.assertEqual(accepted.json()["status"], "accepte")
+        after = next(d for d in game_db.list_domains() if d["id"] == "famille")["counts"]["mot"]
+        self.assertEqual(after, before + 1)
+        mine = self.client.get("/game/suggestions/mine", headers=me).json()["suggestions"]
+        self.assertEqual(mine[0]["status"], "accepte")
+        self.assertEqual(self.client.post(url, headers=EXPERT, json={"decision": "accepter"}).status_code, 409)
+
+    def test_refusal_needs_a_reason(self):
+        me = self.player("moi")
+        sid = self.suggest(me, "le truc").json()["id"]
+        url = f"/experts/api/suggestions/{sid}/decision"
+        self.assertEqual(self.client.post(url, headers=EXPERT, json={"decision": "refuser"}).status_code, 400)
+        done = self.client.post(url, headers=EXPERT, json={"decision": "refuser", "reason": "trop vague"})
+        self.assertEqual(done.json()["status"], "refuse")
+        mine = self.client.get("/game/suggestions/mine", headers=me).json()["suggestions"]
+        self.assertEqual(mine[0]["reason"], "trop vague")
+
+    def test_suggestion_rules(self):
+        me = self.player("moi")
+        self.assertEqual(self.suggest(me, "la famille", "famille").status_code, 409)
+        self.assertEqual(self.suggest(me, "http://x.com/a", "famille").status_code, 400)
+        self.assertEqual(self.suggest(me, "你好", "famille").status_code, 400)
+        self.assertEqual(self.suggest(me, "a", "famille").status_code, 400)
+        self.assertEqual(self.suggest(me, "un deux trois quatre cinq six sept", "famille").status_code, 400)
+        self.assertEqual(self.suggest(me, "le tam-tam", "inconnu").status_code, 404)
+        self.assertEqual(self.suggest(me, "le grand tam-tam", "famille").status_code, 200)
+        self.assertEqual(self.suggest(me, "Le grand tam-tam", "famille").status_code, 409)
+        self.assertIn(self.client.post("/game/suggestions", json={}).status_code, (400, 403))
+
+    def test_suggestion_daily_limit(self):
+        me = self.player("moi")
+        for i in range(bank_db.SUGGESTION_DAILY_LIMIT):
+            self.assertEqual(self.suggest(me, f"mot nouveau {chr(97 + i)}", "famille").status_code, 200)
+        self.assertEqual(self.suggest(me, "encore un mot", "famille").status_code, 429)
+
+    def test_experts_only_and_player_erasure(self):
+        me = self.player("moi")
+        self.suggest(me, "le grand fromage", "famille")
+        self.assertEqual(self.client.get("/experts/api/suggestions").status_code, 403)
+        self.client.post("/player/delete", headers=me)
+        self.assertEqual(self.client.get("/experts/api/suggestions", headers=EXPERT).json()["suggestions"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

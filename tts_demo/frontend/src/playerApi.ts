@@ -186,3 +186,30 @@ export async function submitTranscription(id: string, fonText: string): Promise<
     body: JSON.stringify({ contribution_id: id, fon_text: fonText }),
   });
 }
+
+// --------------------------------------------- Proposer un mot ou une expression ---
+
+export interface MySuggestion {
+  id: string;
+  domain_id: string;
+  kind: "mot" | "phrase";
+  french_text: string;
+  status: "a_valider" | "accepte" | "refuse";
+  reason: string | null;
+}
+
+export async function suggestWord(domainId: string, kind: "mot" | "phrase", frenchText: string): Promise<void> {
+  await call("/game/suggestions", {
+    method: "POST",
+    headers: playerHeaders(),
+    body: JSON.stringify({ domain_id: domainId, kind, french_text: frenchText }),
+  });
+}
+
+export async function fetchMySuggestions(): Promise<MySuggestion[]> {
+  const data = await call<{ suggestions: MySuggestion[] }>("/game/suggestions/mine", {
+    method: "GET",
+    headers: playerHeaders(),
+  });
+  return data.suggestions;
+}

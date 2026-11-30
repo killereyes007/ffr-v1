@@ -233,3 +233,163 @@ def active_bonus_missions() -> list[dict]:
             out.append({"domain_id": r["domain_id"], "bonus_points": r["bonus_points"],
                         "reason": r["reason"], "ends_at": ends.isoformat()})
     return out
+
+
+# ------------------------------------------------ suggestions de mots (joueurs) ---
+
+import re
+import unicodedata
+
+word_suggestions_t = Table(
+    "word_suggestions", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("speaker_id", String(80), nullable=False),
+    Column("domain_id", String(40), ForeignKey("domains.id"), nullable=False),
+    Column("kind", String(12), nullable=False),            # mot | phrase
+    Column("french_text", Text, nullable=False),
+    Column("status", String(12), nullable=False, default="a_valider"),  # a_valider | accepte | refuse
+    Column("reason", Text),                                 # raison du refus
+    Column("reviewed_by", String(80)),
+    Column("item_id", String(36)),                          # élément créé quand accepté
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("reviewed_at", DateTime(timezone=True)),
+    Index("ix_suggest_status", "status"),
+    Index("ix_suggest_speaker", "speaker_id"),
+)
+
+SUGGESTION_DAILY_LIMIT = 20
+SUGGESTION_MAX_CHARS = {"mot": 60, "phrase": 160}
+SUGGESTION_MAX_WORDS = {"mot": 6, "phrase": 20}
+
+
+class SuggestionError(Exception):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+def clean_suggestion(kind: str, value: str) -> str:
+    """Texte français normalisé, ou SuggestionError (message pour le joueur)."""
+    if kind not in SUGGESTION_MAX_CHARS:
+        raise SuggestionError(400, "Choisis « mot » ou « phrase ».")
+    text = re.sub(r"\s+", " ", unicodedata.normalize("NFC", value or "")).strip()
+    if len(text) < 2:
+        raise SuggestionError(400, "Écris au moins deux lettres.")
+    if len(text) > SUGGESTION_MAX_CHARS[kind]:
+        raise SuggestionError(400, f"C'est trop long (maximum {SUGGESTION_MAX_CHARS[kind]} caractères).")
+    if len(text.split()) > SUGGESTION_MAX_WORDS[kind]:
+        raise SuggestionError(400, "Propose un mot ou une expression courte ; pour une phrase, choisis « phrase ».")
+    for ch in text:
+        category = unicodedata.category(ch)
+        ok = (
+            ch in " '’-.,!?;:«»()"
+            or category == "Nd"
+            or (category.startswith("L") and "LATIN" in unicodedata.name(ch, ""))
+            or category == "Mn"
+        )
+        if not ok:
+            raise SuggestionError(400, f"Caractère non autorisé : {ch}. Écris en français, sans lien ni symbole.")
+    if not any(unicodedata.category(ch).startswith("L") for ch in text):
+        raise SuggestionError(400, "Le texte doit contenir des lettres.")
+    return text
+
+
+def add_suggestion(speaker_id: str, domain_id: str, kind: str, value: str) -> dict:
+    text = clean_suggestion(kind, value)
+    s = word_suggestions_t
+    now = _now()
+    since = now - timedelta(days=1)
+    with game_db.engine().begin() as conn:
+        if conn.execute(select(game_db.domains_t.c.id).where(game_db.domains_t.c.id == domain_id)).first() is None:
+            raise SuggestionError(404, "Domaine inconnu.")
+        recent = conn.execute(
+            select(func.count()).select_from(s).where(s.c.speaker_id == speaker_id, s.c.created_at >= since)
+        ).scalar_one()
+        if recent >= SUGGESTION_DAILY_LIMIT:
+            raise SuggestionError(429, "Tu as déjà proposé beaucoup de mots aujourd'hui. Reviens demain !")
+        item_id = game_db.item_id_for(domain_id, text)
+        if conn.execute(select(game_db.items_t.c.id).where(game_db.items_t.c.id == item_id)).first() is not None:
+            raise SuggestionError(409, "Ce mot existe déjà dans ce domaine.")
+        pending = conn.execute(
+            select(s.c.id).where(
+                s.c.domain_id == domain_id, s.c.status == "a_valider", func.lower(s.c.french_text) == text.lower())
+        ).first()
+        if pending is not None:
+            raise SuggestionError(409, "Quelqu'un a déjà proposé ce mot, il attend la relecture.")
+        suggestion_id = str(uuid.uuid4())
+        conn.execute(insert(s).values(
+            id=suggestion_id, speaker_id=speaker_id, domain_id=domain_id, kind=kind,
+            french_text=text, status="a_valider", created_at=now))
+    return {"id": suggestion_id, "french_text": text, "status": "a_valider"}
+
+
+def my_suggestions(speaker_id: str, limit: int = 50) -> list[dict]:
+    s = word_suggestions_t
+    with game_db.engine().connect() as conn:
+        rows = conn.execute(
+            select(s).where(s.c.speaker_id == speaker_id).order_by(s.c.created_at.desc()).limit(limit)
+        ).mappings().all()
+    return [{"id": r["id"], "domain_id": r["domain_id"], "kind": r["kind"],
+             "french_text": r["french_text"], "status": r["status"], "reason": r["reason"]} for r in rows]
+
+
+def list_suggestions(status: str | None = "a_valider", limit: int = 500) -> list[dict]:
+    s = word_suggestions_t
+    q = select(s, game_db.domains_t.c.label.label("domain_label")).join(
+        game_db.domains_t, game_db.domains_t.c.id == s.c.domain_id, isouter=True
+    ).order_by(s.c.created_at.desc()).limit(limit)
+    if status:
+        q = q.where(s.c.status == status)
+    with game_db.engine().connect() as conn:
+        rows = conn.execute(q).mappings().all()
+    return [{
+        "id": r["id"], "domain_id": r["domain_id"], "domain_label": r["domain_label"], "kind": r["kind"],
+        "french_text": r["french_text"], "status": r["status"], "reason": r["reason"],
+        "reviewed_by": r["reviewed_by"], "speaker_id": r["speaker_id"],
+        "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+    } for r in rows]
+
+
+def pending_suggestion_count() -> int:
+    s = word_suggestions_t
+    with game_db.engine().connect() as conn:
+        return conn.execute(select(func.count()).select_from(s).where(s.c.status == "a_valider")).scalar_one()
+
+
+def decide_suggestion(suggestion_id: str, expert: str, accept: bool, reason: str | None, edited_text: str | None) -> dict:
+    """Accepter ajoute le mot au domaine (jouable tout de suite) ; refuser garde la raison."""
+    s = word_suggestions_t
+    now = _now()
+    with game_db.engine().begin() as conn:
+        row = conn.execute(select(s).where(s.c.id == suggestion_id)).mappings().first()
+        if row is None:
+            raise SuggestionError(404, "Suggestion introuvable.")
+        if row["status"] != "a_valider":
+            raise SuggestionError(409, "Cette suggestion a déjà été traitée.")
+        if not accept:
+            if not (reason or "").strip():
+                raise SuggestionError(400, "Indique la raison du refus.")
+            conn.execute(update(s).where(s.c.id == suggestion_id).values(
+                status="refuse", reason=reason.strip()[:300], reviewed_by=expert, reviewed_at=now))
+            return {"id": suggestion_id, "status": "refuse", "item_id": None}
+        text = clean_suggestion(row["kind"], edited_text) if (edited_text or "").strip() else row["french_text"]
+        item_id = game_db.item_id_for(row["domain_id"], text)
+        if conn.execute(select(game_db.items_t.c.id).where(game_db.items_t.c.id == item_id)).first() is not None:
+            raise SuggestionError(409, "Ce mot existe déjà dans ce domaine.")
+        position = conn.execute(
+            select(func.coalesce(func.max(game_db.items_t.c.position), 0))
+            .where(game_db.items_t.c.domain_id == row["domain_id"], game_db.items_t.c.kind == row["kind"])
+        ).scalar_one() + 1
+        conn.execute(insert(game_db.items_t).values(
+            id=item_id, domain_id=row["domain_id"], kind=row["kind"],
+            difficulty=game_db.KIND_TO_LEVEL[row["kind"]], french_text=text, position=position,
+            active=True, created_at=now))
+        conn.execute(update(s).where(s.c.id == suggestion_id).values(
+            status="accepte", french_text=text, reviewed_by=expert, reviewed_at=now, item_id=item_id))
+    return {"id": suggestion_id, "status": "accepte", "item_id": item_id}
+
+
+def delete_player_suggestions(speaker_id: str) -> None:
+    with game_db.engine().begin() as conn:
+        conn.execute(word_suggestions_t.delete().where(word_suggestions_t.c.speaker_id == speaker_id))
