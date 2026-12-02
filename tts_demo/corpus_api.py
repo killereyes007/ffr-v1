@@ -108,9 +108,16 @@ async def export_validated(request: Request):
     return {"count": len(rows), "items": [export_record(r) for r in rows]}
 
 
+def speaker_ref(speaker_id: str) -> str:
+    """Référence pseudonyme d'une voix : sert à séparer les voix à l'entraînement, sans exposer l'identifiant."""
+    import hashlib
+
+    return hashlib.sha256(("fon-corpus:" + str(speaker_id)).encode("utf-8")).hexdigest()[:16]
+
+
 def export_record(row: dict) -> dict:
     return {
-        "id": row["id"], "french_text": row["french_text"], "fon_text": row["fon_text"],
+        "id": row["id"], "speaker_ref": speaker_ref(row["speaker_id"]), "french_text": row["french_text"], "fon_text": row["fon_text"],
         "domain_id": row["domain_id"], "mission_id": row["mission_id"], "difficulty": row["difficulty"],
         "written_status": row["written_status"], "consent_version": row["consent_version"],
         "audio_seconds": row["audio_seconds"], "audio_file": f"{row['id']}/fon_human_reading.wav",
