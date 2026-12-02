@@ -571,6 +571,25 @@ def _merge_phrases() -> None:
 _merge_phrases()
 
 
+def _merge_paragraphs() -> None:
+    from content_paragraphs import EXTRA_PARAGRAPHS
+
+    for domain_id, block in EXTRA_PARAGRAPHS.items():
+        kinds = CONTENT[domain_id]
+        seen = {line.strip().lower() for line in kinds["paragraphe"].splitlines() if line.strip()}
+        added = []
+        for line in block.splitlines():
+            text = line.strip()
+            if text and text.lower() not in seen:
+                seen.add(text.lower())
+                added.append(text)
+        body = kinds["paragraphe"].strip()
+        kinds["paragraphe"] = "\n".join([body, *added]) + "\n"
+
+
+_merge_paragraphs()
+
+
 def iter_items():
     """Produit (domain_id, kind, texte, position) pour tout le contenu."""
     for domain_id, kinds in CONTENT.items():

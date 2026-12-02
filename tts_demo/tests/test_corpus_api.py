@@ -198,10 +198,15 @@ class CorpusApiTests(unittest.TestCase):
         for kind in ("mot", "phrase"):
             cards = game_db.draw_round("sante", 1, 5, [], focus=kind)
             self.assertEqual({c["kind"] for c in cards}, {kind}, kind)
-        # peu de paragraphes par domaine : la manche en contient d'abord, puis se complète
         cards = game_db.draw_round("sante", 1, 5, [], focus="paragraphe")
+        self.assertEqual({c["kind"] for c in cards}, {"paragraphe"})
         self.assertEqual(len(cards), 5)
-        self.assertEqual(sum(c["kind"] == "paragraphe" for c in cards), 3)
+
+    def test_every_domain_has_at_least_30_distinct_paragraphs(self):
+        from game_content import CONTENT
+        for domain_id, kinds in CONTENT.items():
+            lines = [x.strip() for x in kinds["paragraphe"].splitlines() if x.strip()]
+            self.assertGreaterEqual(len(set(lines)), 30, domain_id)
 
     def test_scene_images_are_playable_and_become_image_cards(self):
         images = self.client.get("/game/images").json()["images"]
