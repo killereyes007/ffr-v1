@@ -9,6 +9,7 @@ Le schéma est créé au démarrage et le contenu (game_content.py) est inséré
 façon idempotente : relancer ne duplique rien.
 """
 
+from __future__ import annotations
 import json
 import logging
 import os
@@ -115,7 +116,24 @@ def init_db(default_dir: Path) -> None:
     """Crée le schéma et insère le contenu manquant."""
     global _engine
     url = _database_url(default_dir)
-    _engine = create_engine(url, pool_pre_ping=True, future=True)
+    connect_args: dict = {}
+    pool_recycle = -1
+    if url.startswith("mysql"):
+        # Hébergement mutualisé distant (ex. Hostinger) : une connexion qui
+        # traîne peut rester bloquée bien au-delà du délai du proxy Render,
+        # ce qui tronque la réponse HTTP côté client ("Unexpected end of
+        # JSON input"). Un délai de connexion explicite, plus un recyclage
+        # avant le wait_timeout habituel (souvent 300s) de ce type
+        # d'hébergement, évite les connexions mortes ou qui pendent.
+        connect_args = {"connect_timeout": 10}
+        pool_recycle = 280
+    _engine = create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_recycle=pool_recycle,
+        connect_args=connect_args,
+        future=True,
+    )
     metadata.create_all(_engine)
     _ensure_columns()
     inserted = seed_content()
