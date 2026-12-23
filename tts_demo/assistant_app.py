@@ -19,7 +19,7 @@ import gradio as gr
 import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -1542,6 +1542,67 @@ async def admin_stats_request(request: Request):
             status_code=500,
             detail="Impossible de calculer les statistiques.",
         ) from error
+
+
+SOCIAL_PREVIEW_CRAWLER_MARKERS = (
+    "whatsapp",
+    "facebookexternalhit",
+    "twitterbot",
+    "linkedinbot",
+    "slackbot",
+    "telegrambot",
+    "discordbot",
+    "skypeuripreview",
+    "redditbot",
+    "viber",
+    "pinterest",
+    "embedly",
+)
+
+SOCIAL_PREVIEW_TITLE = "Le carnet des voix"
+SOCIAL_PREVIEW_DESCRIPTION = (
+    "Des phrases quotidiennes en fon, une radio fictive et des repères "
+    "sourcés sur les histoires plurielles du Bénin."
+)
+SOCIAL_PREVIEW_IMAGE_PATH = "/game-assets/images/home-hero.png"
+
+
+def render_social_preview_html(base_url: str) -> str:
+    page_url = base_url.rstrip("/") + "/"
+    image_url = base_url.rstrip("/") + SOCIAL_PREVIEW_IMAGE_PATH
+    return f"""<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<title>{SOCIAL_PREVIEW_TITLE}</title>
+<meta property="og:title" content="{SOCIAL_PREVIEW_TITLE}" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="{page_url}" />
+<meta property="og:description" content="{SOCIAL_PREVIEW_DESCRIPTION}" />
+<meta property="og:image" content="{image_url}" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="{SOCIAL_PREVIEW_TITLE}" />
+<meta name="twitter:description" content="{SOCIAL_PREVIEW_DESCRIPTION}" />
+<meta name="twitter:image" content="{image_url}" />
+</head>
+<body></body>
+</html>"""
+
+
+@web_app.middleware("http")
+async def social_preview_crawler_middleware(request: Request, call_next):
+    # Gradio's own root page ships hardcoded "Gradio" Open Graph tags that a
+    # link-preview crawler (WhatsApp, etc.) reads before our real title, so a
+    # shared link shows generic Gradio promo content instead of the project's
+    # own name/description/image. Known preview-only crawlers get a tiny
+    # static page with the correct tags instead; everyone else (real
+    # visitors, search engines) still gets the full Gradio app unchanged.
+    if request.url.path == "/":
+        user_agent = request.headers.get("user-agent", "").lower()
+        if any(marker in user_agent for marker in SOCIAL_PREVIEW_CRAWLER_MARKERS):
+            base_url = f"{request.url.scheme}://{request.url.netloc}"
+            return HTMLResponse(render_social_preview_html(base_url))
+    return await call_next(request)
 
 
 if GAME_FRONTEND_DIST.is_dir():
