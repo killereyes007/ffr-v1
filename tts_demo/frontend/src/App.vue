@@ -945,6 +945,12 @@ const canSaveContribution = computed(
 
 let capture: AudioCapture | null = null;
 let stopTimer: ReturnType<typeof setTimeout> | null = null;
+let silenceTimer: ReturnType<typeof setTimeout> | null = null;
+let hasDetectedSpeech = false;
+// Seuils d'énergie (RMS) pour arrêter l'enregistrement tout seul une fois la
+// phrase terminée, au lieu de forcer 30s d'attente à chaque fois.
+const SPEECH_RMS_THRESHOLD = 0.02;
+const SILENCE_STOP_DELAY_MS = 1100;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let contributionRecordingStartedAt: number | null = null;
 
@@ -1125,6 +1131,9 @@ async function finishContributionRecording() {
   if (!capture) return;
   if (stopTimer) clearTimeout(stopTimer);
   stopTimer = null;
+  if (silenceTimer) clearTimeout(silenceTimer);
+  silenceTimer = null;
+  hasDetectedSpeech = false;
   const activeCapture = capture;
   capture = null;
   contributionRecording.value = false;
@@ -1177,8 +1186,26 @@ async function startContributionRecording() {
     const silentOutput = context.createGain();
     silentOutput.gain.value = 0;
     const chunks: Float32Array[] = [];
+    hasDetectedSpeech = false;
+    if (silenceTimer) clearTimeout(silenceTimer);
+    silenceTimer = null;
     processor.onaudioprocess = (event) => {
-      chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+      const samples = event.inputBuffer.getChannelData(0);
+      chunks.push(new Float32Array(samples));
+      let sumSquares = 0;
+      for (let i = 0; i < samples.length; i += 1) sumSquares += samples[i] * samples[i];
+      const rms = Math.sqrt(sumSquares / samples.length);
+      if (rms > SPEECH_RMS_THRESHOLD) {
+        hasDetectedSpeech = true;
+        if (silenceTimer) {
+          clearTimeout(silenceTimer);
+          silenceTimer = null;
+        }
+      } else if (hasDetectedSpeech && !silenceTimer) {
+        // La phrase semble terminée (silence après avoir parlé) : on arrête
+        // tout seul au lieu de faire attendre les 30s du filet de sécurité.
+        silenceTimer = setTimeout(() => void finishContributionRecording(), SILENCE_STOP_DELAY_MS);
+      }
     };
     source.connect(processor);
     processor.connect(silentOutput);
